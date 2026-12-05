@@ -1,6 +1,6 @@
 //! The live state channel: a small, fixed-layout snapshot Nagare publishes so other programs can read what it is
 //! showing and doing - its appearance and its live moment - without impersonating it. aegis-nagare reads it to continue
-//! near the running Nagare on the lock screen; a shell mod (the user's SeaShell / PimpMyShell) could read it to react
+//! near the running Nagare on the lock screen; a shell mod (such as SeaShell / PimpMyShell) could read it to react
 //! in the taskbar (pulse to the music, show Nagare-maru in the tray while it sails). Nagare is only ever the publisher.
 //!
 //! This module is the **pure codec** - the fixed byte layout and a seqlock so a reader never sees a torn write. It does

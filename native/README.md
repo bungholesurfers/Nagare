@@ -1569,8 +1569,12 @@ linked slower here, and was left out.) The PGO builds set fat LTO, one unit and 
 themselves (`CARGO_PROFILE_RELEASE_*`), so a release keeps the last few
 percent. `cargo xtask pgo` builds with profile-guided optimisation:
 1. an instrumented build (`cargo xtask pgo-instrument`);
-2. twelve `--test` runs with it, through both glare modes, every tone curve, auto exposure, the noise, the
-   desaturation, the overlay and the day cycle, under OpenGL and under Vulkan (`cargo xtask pgo-train`);
+2. twenty `--test` runs with it, 12 scene seconds each, the software renderer's whole ones shorter and smaller
+   (`cargo xtask pgo-train`): both glare modes, every tone curve, auto exposure, the
+   noise, the desaturation, the overlays and the day cycle; by day the sun's glint and light in the water, maru-chan
+   riding the wave and the lanterns; the music, the disco ball, motion blur's sub-frames and the 4th Wall; under
+   OpenGL, Vulkan and the software renderer, lite and whole - and, with `NAGARE_FIRMWARE` set, the panel in the
+   firmware's Rodin;
 3. LLVM merges what they recorded into `pgo\nagare.profdata`, with the compiler that recorded it in
    `pgo\nagare.profdata.txt` (`cargo xtask pgo-merge`; it needs `rustup component add llvm-tools`, which
    `rust-toolchain.toml` lists);
@@ -1583,6 +1587,10 @@ The main thread's CPU work per frame, at 60 fps on 1280 × 720, four runs each:
 | thin LTO (the profile)    | 0.473 ms | 0.172 ms     | 0.720 ms |
 | fat LTO, 1 codegen unit   | 0.441 ms | 0.172 ms     | 0.687 ms |
 | fat LTO + PGO             | 0.330 ms | 0.171 ms     | 0.575 ms |
+
+Thin LTO with PGO is no substitute (0.2.0, the same profile, two rounds each, the GPU locked at 1200 MHz): it builds
+in 191 s rather than 292, but OpenGL's CPU work per frame goes from 1.43 to 1.71 ms, the wave's simulation from 0.53
+to 0.70, and the software renderer's whole frame from 85 to 97 ms. The inner loops lose the inlining across crates.
 
 The repository's release workflow (`.github/workflows/native-release.yml`) runs only `cargo xtask pgo-build`, since
 the training draws the scene and needs a GPU, which the workflow's machines lack. Record the profile on a PC and
@@ -1603,7 +1611,7 @@ The build tasks are a small Rust program, `xtask/` (standard library only), whic
 | `cargo xtask shots DIR [--exe EXE] [-- ARGS...]` | the regression shots across the renderer/scene matrix (OpenGL, Vulkan and Vulkan supersampled, plus the day, music, Season Pass and disco variants), at 6 s and 25 s |
 | `cargo xtask compare DIR1 DIR2` | two shots folders compared byte for byte |
 | `cargo xtask wavediff [--particles] [A B]` | CPU vs GPU as raw data: the wave mesh (`gpuWave`), or with `--particles` the particle pool (`gpuParticles`); with no files runs both under Vulkan and reports the difference; with two dump files diffs those |
-| `cargo xtask perf DIR [--seconds S] [--no-lock] [-- ARGS...]` | each stage's CPU and each pass's GPU cost: Vulkan and OpenGL, each as a `--test` run (vsync off, the frame's pure work) and a `--window` run (real pacing), 15 s at 1920x1080, the reports into DIR and each table printed. Locks the GPU's clocks at their maximum first (`sudo nvidia-smi --lock-gpu-clocks`) and puts them back after, whatever happens - left to the driver, a scene this light sits at about half the clock, every pass taking ~3x longer and jittering with it, so runs would not compare; `--no-lock` measures as the driver clocks. The runs take a copy of the config (with `machine.json`, so no first-start benchmark runs), the panel hidden - never the user's own, since a run that is not a test autosaves what `--set` gives it. Quit Nagare first: the runs would share the GPU with it. `perf --reset` puts the clocks back after a run cut short |
+| `cargo xtask perf DIR [--exe EXE] [--seconds S] [--clock MHZ] [--no-lock] [-- ARGS...]` | each stage's CPU and each pass's GPU cost: Vulkan and OpenGL, each as a `--test` run (vsync off, the frame's pure work) and a `--window` run (real pacing), 15 s at 1920x1080, the reports into DIR and each table printed. Locks the GPU's clocks at their maximum first (`sudo nvidia-smi --lock-gpu-clocks`) and puts them back after, whatever happens - left to the driver, a scene this light sits at about half the clock, every pass taking ~3x longer and jittering with it, so runs would not compare; `--clock MHZ` locks them there instead, `--no-lock` measures as the driver clocks. The runs take a copy of the config (with `machine.json`, so no first-start benchmark runs), the panel hidden - never the user's own, since a run that is not a test autosaves what `--set` gives it. Quit Nagare first: the runs would share the GPU with it. `perf --reset` puts the clocks back after a run cut short |
 | `cargo xtask ready` | everything before a commit: `check`, `pgo`, then `installer --no-build --install` |
 
 A Nagare running from `target\release` would lock its exe against the build; the tasks move such an exe aside (to

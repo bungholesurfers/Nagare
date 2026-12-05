@@ -20,7 +20,7 @@ cargo xtask <task>, from native/:
   check                what CI checks: clippy for Windows, Linux and macOS and for xtask (warnings are errors), and the tests
   pgo                  the whole PGO pass: pgo-instrument, pgo-train, pgo-merge, pgo-build (~20 minutes)
   pgo-instrument       the instrumented build, into target/pgo-instrumented
-  pgo-train [SECONDS]  the training runs with it (default 20 scene seconds each)
+  pgo-train [SECONDS]  the training runs with it (default 12 scene seconds each)
   pgo-merge            merge what they recorded into pgo/nagare.profdata, the profile the release workflow builds from
   pgo-build            the optimised release build from pgo/nagare.profdata (fat LTO, one codegen unit): target/release
   installer [--no-build] [--install]
@@ -37,13 +37,13 @@ cargo xtask <task>, from native/:
                        compare what the CPU vs the GPU builds, as raw data: the wave mesh (gpuWave), or with
                        --particles the particle pool (gpuParticles). No files: runs both under Vulkan and reports
                        the difference; two dump files (from --dump-wave / --dump-particles): diffs those
-  perf DIR [--exe EXE] [--seconds S] [--no-lock] [-- ARGS...]
+  perf DIR [--exe EXE] [--seconds S] [--clock MHZ] [--no-lock] [-- ARGS...]
                        each stage's CPU and each pass's GPU cost under locked GPU clocks: Vulkan and OpenGL, each
                        as a --test run (vsync off: the frame's pure work) and a --window run (real pacing), 15 s
                        each at 1920x1080, the reports into DIR and each run's table printed. Locks the GPU's clocks
                        at their maximum first (sudo nvidia-smi --lock-gpu-clocks: left to the driver, a scene this
-                       light runs at half the clock and jitters) and puts them back after, whatever happens;
-                       --no-lock measures as the driver clocks. The runs take a copy of the config, the panel
+                       light runs at half the clock and jitters), or at --clock's MHz, and puts them back after,
+                       whatever happens; --no-lock measures as the driver clocks. The runs take a copy of the config, the panel
                        hidden, never the user's own (a run autosaves what --set gives it). Quit Nagare first: the
                        runs would share the GPU with it. ARGS go to every run
   perf --reset         put the GPU's clocks back, after a perf cut short
@@ -52,7 +52,8 @@ cargo xtask <task>, from native/:
   help                 this
 ";
 
-/// The training runs: what the scene draws by default, then each enhancement's path and the console's own glare.
+/// The training runs: what the scene draws by default, then each enhancement's path and the console's own glare, on
+/// each renderer. An argument NAME=VALUE whose name starts NAGARE_ goes into the run's environment instead.
 const TRAINING: &[&[&str]] = &[
     &[],
     &["--set", "glareMode=0"],
@@ -64,8 +65,24 @@ const TRAINING: &[&[&str]] = &[
     &["--set", "tonemap=5", "--test-date", "2026-01-10T07:00:00"],
     &["--test-date", "2026-09-01T13:00:00", "--set", "aeEnabled=1", "--set", "aeMetering=1"],
     &["--renderer", "vulkan"],
-    &["--renderer", "vulkan", "--set", "gpuWave=0", "--set", "glareMode=0", "--set", "aeEnabled=1"],
+    &["--renderer", "vulkan", "--set", "gpuWave=0", "--set", "gpuParticles=0", "--set", "glareMode=0", "--set", "aeEnabled=1"],
     &["--renderer", "vulkan", "--set", "tonemap=3", "--perf-overlay", "3", "--ui"],
+    // By day, the sun's glint, flakes, caustics, clouds and light in the water; maru-chan riding the wave, its weight
+    // on the swell, its wake, spray and reflection; lanterns adrift; supersampled.
+    &["--renderer", "vulkan", "--test-date", "2007-06-15T10:00:00", "--set", "maruAt=0.4", "--set", "lanterns=3", "--set", "supersample=2"],
+    &["--renderer", "opengl", "--test-date", "2007-06-15T10:00:00", "--set", "maruAt=0.4", "--set", "lanterns=3"],
+    // The music's backdrop and the disco ball, its beams and its spots through the wave.
+    &["--renderer", "opengl", "--set", "musicPlaying=1", "--set", "discoWithMusic=1", "--set", "discoRiseSec=2"],
+    &["--renderer", "vulkan", "--set", "musicPlaying=1", "--set", "discoWithMusic=1", "--set", "discoRiseSec=2", "--metering-overlay"],
+    // Motion blur's sub-frames, the wave built again for each; the 4th Wall's camera, wireframe and HDR preview.
+    &["--renderer", "vulkan", "NAGARE_SUBFRAMES=4", "--set", "fourthWallWireframe=1", "--set", "fourthWallYaw=8", "--set", "fourthWallCameraZ=0.4", "--set", "fourthWallHdrPreview=1"],
+    // The software renderer: lite, with its own panel painter; whole, by day, with maru-chan and the lanterns; whole,
+    // with the music, the disco ball and the metering overlay. Whole, it draws some 7 frames a second at 1280 x 720 of
+    // a scene clocked at 60, so those run smaller and shorter - its loops are per pixel, and a smaller frame trains the
+    // same code - the last --exit-after given counting.
+    &["--renderer", "software", "--ui", "--exit-after", "8"],
+    &["--renderer", "software", "--set", "softwareLite=0", "--test-date", "2007-06-15T10:00:00", "--set", "maruAt=0.4", "--set", "lanterns=3", "--size", "640x360", "--exit-after", "5"],
+    &["--renderer", "software", "--set", "softwareLite=0", "--set", "musicPlaying=1", "--set", "discoWithMusic=1", "--set", "discoRiseSec=2", "--metering-overlay", "--size", "640x360", "--exit-after", "5"],
 ];
 
 /// The regression shots' runs: each renderer, and OpenGL with the enhancements off (the identity check's).
@@ -115,7 +132,7 @@ fn main() {
         Some("check") => check(),
         Some("pgo") => pgo(),
         Some("pgo-instrument") => pgo_instrument(),
-        Some("pgo-train") => match rest.first().map_or(Ok(20.0), |s| s.parse::<f64>()) {
+        Some("pgo-train") => match rest.first().map_or(Ok(12.0), |s| s.parse::<f64>()) {
             Ok(seconds) => pgo_train(seconds),
             Err(_) => Err("pgo-train takes the seconds each run lasts".into()),
         },
@@ -251,10 +268,20 @@ fn pgo_train(seconds: f64) -> Result {
     if !instrumented.exists() {
         return Err(format!("no instrumented build at {}; cargo xtask pgo-instrument first", instrumented.display()));
     }
-    for (i, extra) in TRAINING.iter().enumerate() {
-        step(&format!("PGO: training run {} of {}: {}", i + 1, TRAINING.len(), extra.join(" ")));
+    // With NAGARE_FIRMWARE set, one run more: the panel read from that firmware (its Rodin), as --firmware reads it.
+    let firmware = std::env::var("NAGARE_FIRMWARE").ok().filter(|d| !d.is_empty());
+    let firmware_run = firmware.as_deref().map(|d| vec!["--renderer", "vulkan", "--ui", "--firmware", d]);
+    let runs: Vec<&[&str]> = TRAINING.iter().copied().chain(firmware_run.as_deref()).collect();
+    for (i, extra) in runs.iter().enumerate() {
+        step(&format!("PGO: training run {} of {}: {}", i + 1, runs.len(), extra.join(" ")));
         let mut cmd = Command::new(&instrumented);
-        cmd.current_dir(native()).args(["--test", "--exit-after", &seconds.to_string()]).args(*extra).stdout(std::process::Stdio::null());
+        cmd.current_dir(native()).args(["--test", "--exit-after", &seconds.to_string()]).stdout(std::process::Stdio::null());
+        for arg in extra.iter() {
+            match arg.split_once('=').filter(|(name, _)| name.starts_with("NAGARE_")) {
+                Some((name, value)) => cmd.env(name, value),
+                None => cmd.arg(arg),
+            };
+        }
         run(&mut cmd)?;
     }
     Ok(())
@@ -303,7 +330,7 @@ fn pgo_build() -> Result {
 
 fn pgo() -> Result {
     pgo_instrument()?;
-    pgo_train(20.0)?;
+    pgo_train(12.0)?;
     pgo_merge()?;
     pgo_build()
 }
@@ -578,14 +605,15 @@ unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
     std::process::exit(130)
 }
 
-/// The GPU's clocks locked at their maximum, and put back when this drops - the runs done, an error, a panic - or on
+/// The GPU's clocks locked at their maximum, or at `--clock`'s, and put back when this drops - the runs done, an error, a panic - or on
 /// Ctrl-C. Without it a scene as light as Nagare's leaves the GPU at a low power state, every pass taking about three
 /// times as long and jittering with the clock, so runs would not compare.
 struct ClockLock(PathBuf);
 
 impl ClockLock {
-    fn take(smi: &Path) -> Result<(Self, u32)> {
-        let max: u32 = smi_query(smi, "clocks.max.sm").and_then(|s| s.parse().ok()).ok_or("nvidia-smi reports no clocks.max.sm")?;
+    fn take(smi: &Path, at: Option<u32>) -> Result<(Self, u32)> {
+        let top: u32 = smi_query(smi, "clocks.max.sm").and_then(|s| s.parse().ok()).ok_or("nvidia-smi reports no clocks.max.sm")?;
+        let max = at.unwrap_or(top).min(top);
         #[cfg(windows)]
         {
             let _ = LOCKED_SMI.set(smi.to_path_buf());
@@ -680,7 +708,7 @@ fn perf(args: &[&str]) -> Result {
         Some(i) => (&args[..i], &args[i + 1..]),
         None => (args, &[][..]),
     };
-    let (mut out, mut seconds, mut lock, mut reset) = (None, 15.0f64, true, false);
+    let (mut out, mut seconds, mut lock, mut reset, mut clock) = (None, 15.0f64, true, false, None);
     let mut exe_path = exe(&native().join("target").join("release"), "nagare");
     let mut it = ours.iter();
     while let Some(a) = it.next() {
@@ -688,6 +716,7 @@ fn perf(args: &[&str]) -> Result {
             "--exe" => exe_path = PathBuf::from(it.next().ok_or("--exe needs a path")?),
             "--seconds" => seconds = it.next().and_then(|s| s.parse().ok()).filter(|s: &f64| *s > 0.0).ok_or("--seconds needs a number above 0")?,
             "--no-lock" => lock = false,
+            "--clock" => clock = Some(it.next().and_then(|s| s.parse().ok()).filter(|c: &u32| *c > 0).ok_or("--clock needs MHz")?),
             "--reset" => reset = true,
             dir if out.is_none() => out = Some(PathBuf::from(dir)),
             other => return Err(format!("unexpected {other:?}")),
@@ -697,7 +726,7 @@ fn perf(args: &[&str]) -> Result {
         reset_clocks(&nvidia_smi().ok_or("nvidia-smi not found")?);
         return Ok(());
     }
-    let out = out.ok_or("usage: cargo xtask perf DIR [--exe EXE] [--seconds S] [--no-lock] [-- ARGS...], or perf --reset")?;
+    let out = out.ok_or("usage: cargo xtask perf DIR [--exe EXE] [--seconds S] [--clock MHZ] [--no-lock] [-- ARGS...], or perf --reset")?;
     if nagare_running(&exe_path) {
         return Err("a Nagare is running: quit it first; the runs would share the GPU with it".into());
     }
@@ -709,7 +738,7 @@ fn perf(args: &[&str]) -> Result {
             eprintln!("perf: nvidia-smi not found; measuring as the driver clocks the GPU");
             None
         }
-        (true, Some(smi)) => match ClockLock::take(&smi) {
+        (true, Some(smi)) => match ClockLock::take(&smi, clock) {
             Ok((guard, max)) => {
                 println!("GPU clocks locked at {max} MHz");
                 Some(guard)

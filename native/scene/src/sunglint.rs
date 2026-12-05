@@ -27,7 +27,7 @@
 //! sheen is brightest, as the disco ball's do on its tiles, and one on Nagare-maru (`maru.rs`). Flakes in the sheet
 //! glint as a car's paint does (`Flakes`), and clouds pass before the sun (`Clouds`), taking its light for a moment
 //! from all of these. The glint goes with the sun, gone once it is under the screen, with the scene's fade, and with
-//! the wave's own brightness as the music moves it. On by default (`sunGlint`), at the user's request; off is the
+//! the wave's own brightness as the music moves it. On by default (`sunGlint`); off is the
 //! console's look.
 
 use glow::HasContext;

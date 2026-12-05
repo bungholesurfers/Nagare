@@ -1,6 +1,6 @@
 //! Publishes Nagare's live state to a memory-mapped file, so other programs can read what Nagare is showing and doing
 //! without impersonating it: aegis-nagare reads it to continue near the running Nagare on the lock screen, and a shell
-//! mod (the user's SeaShell / PimpMyShell) could read it to react in the taskbar. The byte layout and the seqlock live
+//! mod (such as SeaShell / PimpMyShell) could read it to react in the taskbar. The byte layout and the seqlock live
 //! in `nagare_scene::state`; this module just owns the file and its mapping and writes a `State` into it each frame.
 //!
 //! The transport is a **file-backed shared mapping**: any program can map the same file read-only and see our writes,
