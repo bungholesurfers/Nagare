@@ -118,8 +118,16 @@ pub fn smooth(x: f64) -> f32 {
 /// The fonts it can be set in: a file in Windows' fonts folder, or egui's own.
 const FONTS: &[&str] = &["arial.ttf", "segoeui.ttf", "bahnschrift.ttf"];
 
-/// The font family the warning is set in for the setting `choice` - the built-in one past the files.
+/// The font family the warning is set in for the setting `choice` - the built-in one past the files, and Rodin, the
+/// firmware's, past that, built-in without it.
 pub fn family(ctx: &egui::Context, choice: usize) -> Option<FontFamily> {
+    if choice == FONTS.len() + 1 {
+        if crate::firmware::active().1.is_some_and(|a| a.fonts && !a.assets.fonts.is_empty()) {
+            // None on the frame it is added, as the files' are.
+            return crate::firmware::font_family(ctx, crate::firmware::Weight::Regular);
+        }
+        return Some(FontFamily::Proportional);
+    }
     system_font(ctx, FONTS.get(choice).copied())
 }
 

@@ -501,7 +501,7 @@ impl ParticlesGpu {
         }
 
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("particle update") });
-        self.dispatch(&mut encoder);
+        self.dispatch(gpu, &mut encoder);
         encoder.copy_buffer_to_buffer(&self.life_out, 0, &self.life_readback, 0, (cap * 4) as u64);
         gpu.queue.submit(Some(encoder.finish()));
 
@@ -513,11 +513,15 @@ impl ParticlesGpu {
     }
 
     /// Records the update pass (the dispatch covers the whole capacity; freed slots return at once).
-    fn dispatch(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn dispatch(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("particle update"), timestamp_writes: None });
+        let counted = gpu.count_compute(&mut pass, crate::perf::Pass::Particles);
         pass.set_pipeline(&self.update);
         pass.set_bind_group(0, &self.group, &[]);
         pass.dispatch_workgroups((self.capacity.max(1)).div_ceil(64) as u32, 1, 1);
+        if counted {
+            pass.end_pipeline_statistics_query();
+        }
     }
 }
 

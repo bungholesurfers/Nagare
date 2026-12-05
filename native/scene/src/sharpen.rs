@@ -22,6 +22,18 @@ out vec4 oColor;
 uniform sampler2D uSrc;
 uniform vec2 uTexel;
 uniform float uFlip;
+uniform float uOutRange;  // how far over 1 the frame may reach (hdr.rs); 0 for 1
+// How the frame leaves for the screen (hdr.rs): as it is; in linear scRGB, the display's encoding undone and the
+// paper white scaled to its nits over 80; or scaled in linear light and encoded again, a preview of an HDR display's
+// picture on an SDR one.
+uniform int uOutMode;
+uniform float uOutScale;
+vec4 toScreen(vec4 c) {
+  if (uOutMode == 0) return c;
+  vec3 l = pow(max(c.rgb, 0.0), vec3(2.2)) * uOutScale;
+  if (uOutMode == 1) return vec4(l, c.a);
+  return vec4(pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.2)), c.a);
+}
 uniform float uPeak;
 uniform float uStrength;
 void main() {
@@ -46,7 +58,7 @@ void main() {
   vec3 amp = sqrt(clamp(min(lo, 2.0 - hi) / max(hi, vec3(1e-5)), 0.0, 1.0));
   vec3 w = amp * uPeak;
   vec3 sharp = clamp((b * w + d * w + f * w + h * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
-  oColor = vec4(clamp(e + (sharp - e) * uStrength, 0.0, 1.0), centre.a);
+  oColor = toScreen(vec4(clamp(e + (sharp - e) * uStrength, 0.0, max(1.0, uOutRange)), centre.a));
 }";
 
 /// Whether it runs, and what the pass gets: CAS's peak weight, from `sharpenAmount` (0 the softest, 1 the most), and

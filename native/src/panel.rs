@@ -23,7 +23,7 @@ use crate::settings::{
     NATIVE_META, PARTICLE_LAYOUT, PARTICLE_META, SEQUENCE_OPTIONS, THEME_OPTIONS, WAVE_LAYOUT, WAVE_META,
 };
 
-const TABS: [&str; 9] = ["Scene", "Input", "Backdrop", "Wave", "Post", "Particles", "Panel", "Resources", "Maru-time"];
+const TABS: [&str; 10] = ["Scene", "Input", "Backdrop", "Wave", "Post", "Particles", "Panel", "Resources", "Maru-time", "4th Wall"];
 // The label column's width, in points: the longest names (aeHighlightTarget) fit.
 const LABEL_WIDTH: f32 = 168.0;
 // The scroll hint: how many scrolls down put it away, and how far apart in time two must be to count as two.
@@ -144,8 +144,18 @@ pub struct Actions {
     pub maru_now: bool,
     /// The disco ball lowered at once: the maru-time tab's Drop now.
     pub disco_now: bool,
+    /// A fleet of lanterns set adrift at once: the maru-time tab's Float now.
+    pub lanterns_now: bool,
+    /// The pretended monitor's window opened, or closed: the 4th Wall tab's button.
+    pub pretend_monitor: bool,
     /// The epilepsy warning shown at once: Scene's Show it now.
     pub warning_now: bool,
+    /// The boot sound played at once: Scene's Start, Play the boot sound.
+    pub boot_sound_now: bool,
+    /// Scene's Firmware: the folder picker, Look again, Forget.
+    pub firmware_choose: bool,
+    pub firmware_find: bool,
+    pub firmware_forget: bool,
     /// The benchmark run again (Resources' Graphics) - Some(true) the 5-second one, Some(false) the 10-second one - and
     /// the intro's card played now (Scene's First start).
     pub benchmark: Option<bool>,
@@ -167,7 +177,13 @@ impl Actions {
         self.autostart = self.autostart.or(other.autostart);
         self.maru_now |= other.maru_now;
         self.warning_now |= other.warning_now;
+        self.boot_sound_now |= other.boot_sound_now;
+        self.firmware_choose |= other.firmware_choose;
+        self.firmware_find |= other.firmware_find;
+        self.firmware_forget |= other.firmware_forget;
         self.disco_now |= other.disco_now;
+        self.lanterns_now |= other.lanterns_now;
+        self.pretend_monitor |= other.pretend_monitor;
         self.benchmark = self.benchmark.or(other.benchmark);
         self.intro_now |= other.intro_now;
         self.check_update |= other.check_update;
@@ -203,7 +219,22 @@ pub struct Header<'a> {
     pub fps_source: &'a str,
     pub pacing: &'a str,
     /// Auto exposure's last peak, and what it adds to the exposure now.
-    pub ae_state: (Option<f64>, f64),
+    pub ae_state: crate::auto_exposure::Reading,
+    /// The display the scene is on, as Windows reports it (display.rs), and whether the renderer is Vulkan's, for the
+    /// knobs only it has.
+    pub display: String,
+    pub vulkan: bool,
+    /// Whether the software renderer draws, which has no metering overlay.
+    pub software: bool,
+    /// The metering overlay (metering.rs), on or off.
+    pub metering: &'a mut bool,
+    /// Whether the pretended monitor's window is open (extra.rs), and how many other monitors' windows are.
+    pub pretend_open: bool,
+    pub other_monitors: usize,
+    /// Auto exposure's knobs as it runs them this frame (metering.rs's Look), and what it saw, while the metering
+    /// overlay reads it back: the feedback under its knobs.
+    pub ae_look: Option<crate::metering::Look>,
+    pub ae_snapshot: Option<&'a crate::metering::Snapshot>,
     /// The command line's arguments, as typed.
     pub args: &'a str,
     /// Where the config is kept, the home directory written as %APPDATA% or ~, and how its last save went.
@@ -211,6 +242,8 @@ pub struct Header<'a> {
     pub config_status: &'a str,
     /// What the system's media sessions say, for the Music section.
     pub media: &'a str,
+    /// The user's own firmware, as found and read (firmware.rs).
+    pub firmware: &'a crate::firmware::Firmware,
     /// What listening to the music hears, a line.
     pub audio: &'a str,
     /// Whether the scene is behind the desktop icons, and whether the panel fills a settings window of its own.
@@ -247,6 +280,12 @@ pub struct Header<'a> {
 #[derive(Default)]
 struct HeaderActions {
     ae: bool,
+    /// The AE row's target knob moved, and its Go to AE settings pressed.
+    ae_target: Option<f64>,
+    go_ae: bool,
+    /// The perf overlay's controls clicked (its level, or maru-time), and the metering overlay's.
+    lock_perf: bool,
+    lock_metering: bool,
     reveal_gpu: bool,
     reveal_config: bool,
     autostart: Option<bool>,
@@ -275,11 +314,76 @@ pub struct Panel {
     /// times (`main.rs` keeps its dismissal in the config, `scrollHintDismissed`); the scroll offset last seen, the
     /// scrolls down counted, and when the last one moved it.
     pub scroll_hint: bool,
+    /// How wide Software Update's controls were last laid out, in points: they share the top row while it has room.
+    update_width: f32,
     scroll_last: f32,
+    /// Scrolling since the cursor's last tick, in points, and the offset it was measured from (ui_sound.rs).
+    tick_scroll: f32,
+    tick_from: Option<f32>,
+    tick_moved: Option<std::time::Instant>,
+    /// Whether the settings scrolled at the last frame: a scroll moving at every frame never starts again.
+    tick_was_moving: bool,
     scroll_gestures: u32,
     scroll_at: f64,
     /// The link clicked, whose prompt asks whether to open it in the browser, copy it, or neither (`link`).
     link_asked: Option<String>,
+    /// The tab shown last frame, None while the panel was not on screen; the overlays a tab switched on
+    /// (tab_overlays); and the control to glow, 1 the metering overlay's, 2 the perf overlay's, since when.
+    seen: Option<usize>,
+    auto: Option<AutoOverlays>,
+    /// The tab whose overlay opens overlayTabDelayMs after it was shown, and since when.
+    pending: Option<(std::time::Instant, usize)>,
+    /// The perf overlay and the metering overlay locked as chosen: clicked on while the Post or Resources tab showed,
+    /// so that neither tab touches them, until each is turned off.
+    locked: (bool, bool),
+    highlight: Option<(std::time::Instant, u8)>,
+    /// A section to scroll to as its tab is laid out, once: Go to AE settings.
+    scroll_to: Option<&'static str>,
+}
+
+/// The overlays a tab switched on as it was shown, and what to put back as it is left: the values before, and the
+/// ones set, so that a change by hand in between is kept instead.
+struct AutoOverlays {
+    before: (u8, bool, bool),
+    set: (u8, bool, bool),
+    /// Which it switched on: 1 the metering overlay (Post), 2 the perf overlay with maru-time (Resources).
+    which: u8,
+}
+
+/// How long the glow around a control a tab switched on lasts.
+const GLOW_SEC: f32 = 3.0;
+
+/// The AE row's target knob: the target of the meter in use, with its meta's range and help.
+struct AeKnob {
+    key: &'static str,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    help: &'static str,
+}
+
+fn ae_knob(native: &NativeSettings) -> Option<AeKnob> {
+    let key = if native.ae_meter.round() == 1.0 {
+        "aeMeanTarget"
+    } else if native.ae_metering == 0.0 {
+        "aeHighlightTarget"
+    } else {
+        "aeLuminanceTarget"
+    };
+    let m = meta_of(NATIVE_META, key)?;
+    Some(AeKnob { key, value: native.get(key)?, min: m.min, max: m.max, step: m.step, help: m.help })
+}
+
+/// Auto exposure as it runs this frame, for the feedback under its knobs: what it read, its knobs as the overlay
+/// reads them (metering.rs), and what it saw, while the metering overlay has it.
+struct Live<'a> {
+    reading: crate::auto_exposure::Reading,
+    look: &'a crate::metering::Look,
+    snapshot: Option<&'a crate::metering::Snapshot>,
+    /// The frame rate as the grain's shutter reads it, and its stops at it (postprocess.rs).
+    fps: f32,
+    stops: f32,
 }
 
 impl Panel {
@@ -303,12 +407,109 @@ impl Panel {
             held: Vec::new(),
             month_swatches: None,
             link_asked: None,
+            seen: None,
+            pending: None,
+            auto: None,
+            locked: (false, false),
+            highlight: None,
+            scroll_to: None,
             streamer: false,
             gpu_revealed: false,
             scroll_hint: true,
+            update_width: 420.0,
             scroll_last: 0.0,
+            tick_scroll: 0.0,
+            tick_from: None,
+            tick_moved: None,
+            tick_was_moving: false,
             scroll_gestures: 0,
             scroll_at: f64::NEG_INFINITY,
+        }
+    }
+
+    /// The overlays a tab switches on as it is shown - Post the metering overlay, Resources the perf overlay at 3 with
+    /// Nagare-maru - and puts back as it is left; `showing` false while the panel is not on screen at all, which is
+    /// leaving too. A value changed by hand in between is kept, and nothing put back. The tab left's overlay closes at
+    /// once, and the new one's opens `delay` later, with its sound; until then, the time left, for a repaint.
+    fn tab_overlays(&mut self, showing: bool, delay: std::time::Duration, perf_level: &mut u8, maru: &mut bool, metering: &mut bool) -> Option<std::time::Duration> {
+        let tab = showing.then_some(self.tab);
+        if tab != self.seen {
+            self.seen = tab;
+            if let Some(a) = self.auto.take() {
+                // Puts back what the tab switched on, where it still stands as set and was not locked meanwhile.
+                match a.which {
+                    1 if !self.locked.1 && *metering == a.set.2 => *metering = a.before.2,
+                    2 if !self.locked.0 && (*perf_level, *maru) == (a.set.0, a.set.1) => (*perf_level, *maru) = (a.before.0, a.before.1),
+                    _ => {}
+                }
+            }
+            self.pending = tab.filter(|&t| matches!(TABS[t], "Post" | "Resources")).map(|t| (std::time::Instant::now(), t));
+        }
+        let (since, tab) = self.pending?;
+        let left = delay.saturating_sub(since.elapsed());
+        if !left.is_zero() {
+            return Some(left);
+        }
+        self.pending = None;
+        let before = (*perf_level, *maru, *metering);
+        let (set, which) = match TABS[tab] {
+            "Post" if !self.locked.1 => ((before.0, before.1, true), 1),
+            "Resources" if !self.locked.0 => ((3, true, before.2), 2),
+            _ => return None,
+        };
+        if set == before {
+            return None;
+        }
+        (*perf_level, *maru, *metering) = set;
+        self.auto = Some(AutoOverlays { before, set, which });
+        self.highlight = Some((std::time::Instant::now(), which));
+        crate::ui_sound::play(crate::ui_sound::Ui::Overlay);
+        None
+    }
+
+    /// The overlays' locks (tab_overlays): a click on the perf overlay's controls or the metering overlay's while the
+    /// Post or Resources tab shows locks that overlay as chosen; turning it off unlocks it.
+    fn lock_overlays(&mut self, pressed: &HeaderActions, perf_level: u8, metering: bool) {
+        if matches!(TABS[self.tab], "Post" | "Resources") {
+            self.locked.0 |= pressed.lock_perf;
+            self.locked.1 |= pressed.lock_metering;
+        }
+        if perf_level == 0 {
+            self.locked.0 = false;
+        }
+        if !metering {
+            self.locked.1 = false;
+        }
+    }
+
+    /// While the panel is not on screen anywhere: a tab left (tab_overlays), its overlays put back.
+    pub fn not_showing(&mut self, perf_level: &mut u8, maru: &mut bool, metering: &mut bool) {
+        self.tab_overlays(false, std::time::Duration::ZERO, perf_level, maru, metering);
+    }
+
+    /// The cursor's tick as a scroll begins - the panel moving after uiSoundScrollIdleMs still - then for every
+    /// uiSoundScrollPt points it goes on, by the wheel, the bar or a jump.
+    fn scroll_tick<R>(&mut self, out: &egui::scroll_area::ScrollAreaOutput<R>) {
+        let offset = out.state.clamped_offset().y;
+        let from = self.tick_from.replace(offset).unwrap_or(offset);
+        let Some((step, idle)) = crate::ui_sound::scroll_step() else { return };
+        let moved = (offset - from).abs();
+        // A scroll starts after a still frame at least, and uiSoundScrollIdleMs: at a low frame rate a frame alone can
+        // outlast the idle time, and a scroll still moving at every frame goes on, however far apart the frames.
+        let still = !std::mem::replace(&mut self.tick_was_moving, moved > 0.0);
+        if moved <= 0.0 {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.tick_moved.replace(now).is_none_or(|t| still && now - t >= idle) {
+            self.tick_scroll = 0.0;
+            crate::ui_sound::play(crate::ui_sound::Ui::Scroll);
+            return;
+        }
+        self.tick_scroll += moved;
+        if self.tick_scroll >= step {
+            self.tick_scroll %= step;
+            crate::ui_sound::play(crate::ui_sound::Ui::Scroll);
         }
     }
 
@@ -380,8 +581,8 @@ impl Panel {
         }
     }
 
-    /// Sets any numeric setting by its name, the native app's first, as if from the panel (the command line's --set).
-    /// Returns false if no settings object has it.
+    /// Sets any numeric setting by its name, the native app's first, as if from the panel (the command line's --set),
+    /// and locks it if the theme writes it, so that it holds. Returns false if no settings object has it.
     pub fn set_any(
         &mut self,
         key: &str,
@@ -395,8 +596,16 @@ impl Panel {
             self.native.set(key, value, native);
         } else if wave.get(key).is_some() {
             self.wave.set(key, value, wave);
+            // One the theme writes is locked too, as its padlock would: the theme writes every frame it moves, and
+            // would have the value back before it was drawn.
+            if let Some(k) = self.wave.lockable.get(key).copied() {
+                self.wave.locked.insert(k);
+            }
         } else if particles.get(key).is_some() {
             self.particles.set(key, value, particles);
+            if let Some(k) = self.particles.lockable.get(key).copied() {
+                self.particles.locked.insert(k);
+            }
         } else {
             return false;
         }
@@ -501,6 +710,9 @@ impl Panel {
         let (fps, wallpaper_available) = (header.fps, header.wallpaper_available);
         let (standalone, is_wallpaper) = (header.standalone, header.is_wallpaper);
         self.surface = header.surface;
+        let (ae_look, ae_snapshot, ae_state) = (header.ae_look.clone(), header.ae_snapshot, header.ae_state);
+        let shutter_fps = crate::postprocess::frame_rate();
+        let live = ae_look.as_ref().map(|look| Live { reading: ae_state, look, snapshot: ae_snapshot, fps: shutter_fps, stops: crate::postprocess::shutter_stops(native, shutter_fps) });
         let blur = native.blur_enabled != 0.0 && !self.is_held("blurEnabled");
         style(ctx, native.ui_scale);
         let held = self.held.clone();
@@ -517,6 +729,7 @@ impl Panel {
             let out = scroll.show(ui, |ui| {
                 brand(ui, &mut self.title, &mut self.link_asked);
                 ui.separator();
+                let mut update_below = false;
                 ui.horizontal(|ui| {
                     let (hide, hint) = if standalone {
                         ("Close", "Close the settings; right-click the desktop and pick the gear to open them again")
@@ -535,38 +748,27 @@ impl Panel {
                         actions.wallpaper = true;
                     }
                     ui.label(RichText::new(format!("{fps:.0} fps")).weak());
-                    // Software Update, at the row's right end.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("Reinstall")
-                            .on_hover_text("Download the channel's version (the stable one, or the latest release) from GitHub and install it now, even if this copy already is that version (or newer): a repair, or a way back to it.\nIt is checked as any update is: only the release key's signed files install. Only a copy the installer installed can do it.")
-                            .clicked()
-                        {
-                            actions.reinstall_update = true;
+                    // Software Update, at the row's right end - or on a row of its own, below, where this one is too
+                    // narrow for it.
+                    if ui.available_width() >= self.update_width + ui.spacing().item_spacing.x {
+                        let (picked, width) = software_update(ui, header.update_auto, native.update_channel.round() as u8, &mut actions);
+                        self.update_width = width;
+                        if let Some(p) = picked {
+                            self.native.set("updateChannel", p as f64, native);
                         }
-                        if ui.button("Check now").on_hover_text("Check GitHub for a newer version now, and install it if there is one").clicked() {
-                            actions.check_update = true;
-                        }
-                        ui.checkbox(&mut *header.update_auto, "Auto-check").on_hover_text(
-                            "Check GitHub for a newer version every day or two (the first check a while after Nagare starts), and install it by itself.\nNothing about you or your PC is sent: only the request.",
-                        );
-                        // The channel, updateChannel: the stable tag, or the newest release published.
-                        let channel = native.update_channel.round() as u8;
-                        let mut picked = channel;
-                        egui::ComboBox::from_id_salt("update-channel")
-                            .selected_text(if channel == 0 { "Stable" } else { "Latest release" })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut picked, 0, "Stable");
-                                ui.selectable_value(&mut picked, 1, "Latest release");
-                            })
-                            .response
-                            .on_hover_text("Which version to update to. Stable: the one the repository's update/stable.txt names. Latest release: the newest release published on GitHub, as soon as it is out. Either way only the release key's signed files install.");
-                        if picked != channel {
-                            self.native.set("updateChannel", picked as f64, native);
-                        }
-                        ui.label("Software Update:");
-                    });
+                    } else {
+                        update_below = true;
+                    }
                 });
+                if update_below {
+                    ui.horizontal(|ui| {
+                        let (picked, width) = software_update(ui, header.update_auto, native.update_channel.round() as u8, &mut actions);
+                        self.update_width = width;
+                        if let Some(p) = picked {
+                            self.native.set("updateChannel", p as f64, native);
+                        }
+                    });
+                }
                 if !header.update_status.is_empty() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -593,8 +795,22 @@ impl Panel {
                     self.gpu_revealed = false;
                 }
                 let hide_gpu = self.streamer && !self.gpu_revealed;
-                let pressed = header_controls(ui, header, native.ae_enabled != 0.0, hide_gpu);
+                // The overlays the tab shown switches on (tab_overlays), before the header draws them.
+                let delay = std::time::Duration::from_secs_f64(native.overlay_tab_delay_ms.max(0.0) / 1000.0);
+                if let Some(left) = self.tab_overlays(true, delay, &mut *header.perf_level, &mut *header.maru, &mut *header.metering) {
+                    ui.ctx().request_repaint_after(left);
+                }
+                let knob = ae_knob(native);
+                let pressed = header_controls(ui, header, native.ae_enabled != 0.0, hide_gpu, knob.as_ref(), self.highlight, self.locked, live.as_ref());
+                self.lock_overlays(&pressed, *header.perf_level, *header.metering);
                 self.gpu_revealed |= pressed.reveal_gpu;
+                if let (Some(v), Some(k)) = (pressed.ae_target, &knob) {
+                    self.native.set(k.key, v, native);
+                }
+                if pressed.go_ae {
+                    self.tab = TABS.iter().position(|t| *t == "Post").unwrap_or(self.tab);
+                    self.scroll_to = Some("Auto exposure (AE)");
+                }
                 if pressed.ae {
                     let on = if native.ae_enabled != 0.0 { 0.0 } else { 1.0 };
                     self.native.set("aeEnabled", on, native);
@@ -602,14 +818,21 @@ impl Panel {
                 actions.reveal_config = pressed.reveal_config;
                 actions.autostart = pressed.autostart;
                 if !held.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(format!(
-                        "The software renderer draws: {} of the heavier settings are held off (struck through), their values kept - Resources' softwareLite",
-                        held.len()
-                    )).color(AMBER).small()).wrap());
+                    let undrawn = held.iter().filter(|k| crate::SOFTWARE_UNDRAWN.iter().any(|(u, _)| u == *k)).count();
+                    let lite = held.len() - undrawn;
+                    let text = if lite > 0 {
+                        format!("The software renderer: {undrawn} settings it does not draw and {lite} heavier ones (Resources' softwareLite) are held off, struck through, their values kept")
+                    } else {
+                        format!("The software renderer: {undrawn} settings it does not draw are held off, struck through, their values kept")
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).color(AMBER).small()).wrap());
                 }
                 ui.separator();
-                // The tabs: in Segoe UI Semibold where Windows has it, each in a faint square frame, the chosen one lit.
-                let tab_font = crate::warning::system_font(ui.ctx(), Some(TAB_FONT));
+                self.departures(ui, native, particles, wave, matches!(header.firmware.status, crate::firmware::Status::Found(..)));
+                // The tabs: in Rodin with the firmware's fonts, else Segoe UI Semibold where Windows has it, each in
+                // a faint square frame, the chosen one lit.
+                let rodin = nagare_scene::firmware::font_family(ui.ctx(), nagare_scene::firmware::Weight::Regular);
+                let tab_font = rodin.or_else(|| crate::warning::system_font(ui.ctx(), Some(TAB_FONT)));
                 ui.horizontal_wrapped(|ui| {
                     for (i, name) in TABS.iter().enumerate() {
                         let changed = self.tab_changes(name);
@@ -629,6 +852,9 @@ impl Panel {
                         }
                         text.append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::Center);
                         if ui.add(egui::Button::new(job).selected(self.tab == i).frame(true)).clicked() {
+                            if self.tab != i {
+                                crate::ui_sound::play(crate::ui_sound::Ui::Tab);
+                            }
                             self.tab = i;
                         }
                     }
@@ -640,8 +866,16 @@ impl Panel {
                     // The native app's enhancements first, apart from the console's settings below them - but on the
                     // Scene tab, whose console state comes first, after them; each setting shows only while the ones its
                     // meta's `when` names allow it. The app's own tabs hold nothing else, and need neither heading.
-                    let enhancements: Vec<&Section> = NATIVE_LAYOUT.iter().filter(|s| s.tab == tab).collect();
+                    let enhancements: Vec<&Section> = NATIVE_LAYOUT.iter().filter(|s| s.tab == tab && s.section != crate::settings::FROM_FIRMWARE).collect();
                     let console_first = tab == "Scene" && !enhancements.is_empty();
+                    if tab == "Scene" {
+                        firmware_status(ui, header.firmware, &mut actions, &mut self.link_asked);
+                        if let (Some(section), crate::firmware::Status::Found(..)) = (NATIVE_LAYOUT.iter().find(|s| s.section == crate::settings::FROM_FIRMWARE), &header.firmware.status) {
+                            sliders(ui, section, "", NATIVE_META, &mut self.native, native, &held, live.as_ref(), &mut self.scroll_to);
+                        }
+                        ui.add_space(10.0);
+                        ui.separator();
+                    }
                     if console_first {
                         console_heading(ui);
                         self.console_knobs(ui, ctx, tab, scene, particles, wave);
@@ -657,9 +891,18 @@ impl Panel {
                         }
                         for section in enhancements {
                             let prefix = if app_tab { "" } else { ENHANCEMENT };
-                            sliders(ui, section, prefix, NATIVE_META, &mut self.native, native, &held);
+                            sliders(ui, section, prefix, NATIVE_META, &mut self.native, native, &held, live.as_ref(), &mut self.scroll_to);
                             if section.keys[0] == "aeEnabled" {
                                 ae_readout(ui, native.ae_enabled != 0.0, header.ae_state, exposure);
+                            }
+                            if section.keys[0] == "hdrOutput" {
+                                ui.label(RichText::new(&header.display).weak().monospace());
+                                if !header.vulkan {
+                                    ui.label(RichText::new("Vulkan only: the OpenGL renderer draws into the window's 8 bits").weak().small());
+                                }
+                            }
+                            if section.keys[0] == "fourthWallDisplayWidth" && !header.vulkan {
+                                ui.label(RichText::new("Vulkan only, but for the first preview: the OpenGL renderer draws straight into the window, so it cannot draw another display's size, nor bring an HDR peak down to this screen's white").weak().small());
                             }
                             if section.keys[0] == "noiseEnabled" && native.noise_enabled != 0.0 && native.noise_mode.round() == 1.0 {
                                 ui.horizontal_wrapped(|ui| {
@@ -676,10 +919,46 @@ impl Panel {
                             if section.keys[0] == "audioReactive" && !header.audio.is_empty() {
                                 ui.add(egui::Label::new(RichText::new(header.audio).weak().small()).wrap());
                             }
+                            if section.keys[0] == "monitors" {
+                                ui.horizontal(|ui| {
+                                    let label = if header.pretend_open { "Close the pretended monitor" } else { "Pretend another monitor" };
+                                    if ui.button(label).on_hover_text("Opens a window drawn as another monitor would be under The backdrop on the others: the same scene without its wave, particles, maru-chan or ball. Any size; close it here or by its own button").clicked() {
+                                        actions.pretend_monitor = true;
+                                    }
+                                    let others = header.other_monitors;
+                                    let text = match (native.monitors.round() as u8, header.is_wallpaper) {
+                                        (2, true) if others > 0 => format!("{others} other monitor{} drawn", if others == 1 { "" } else { "s" }),
+                                        (2, true) => "no other monitor".to_string(),
+                                        (1, true) => "spanning every monitor".to_string(),
+                                        (_, true) => String::new(),
+                                        (_, false) => "as the wallpaper; in a window, only the pretended one".to_string(),
+                                    };
+                                    ui.label(RichText::new(text).weak().small());
+                                });
+                            }
                             if section.keys[0] == "maruChan" {
                                 ui.add_space(4.0);
                                 if ui.button("Sail now").on_hover_text("Sends maru-chan across the screen now, whatever the schedule").clicked() {
                                     actions.maru_now = true;
+                                }
+                            }
+                            if section.keys[0] == "lanterns" {
+                                ui.add_space(4.0);
+                                if ui.button("Float now").on_hover_text("Sets a fleet of lanterns adrift now, whatever the calendar: as many as lanternCount, one after another").clicked() {
+                                    actions.lanterns_now = true;
+                                }
+                            }
+                            if section.keys[0] == "startTransition" {
+                                ui.add_space(4.0);
+                                let there = crate::boot_sound::present();
+                                let where_ = crate::boot_sound::path().map_or_else(|| "beside the config".to_string(), |p| p.display().to_string());
+                                let hint = if there {
+                                    format!("Plays the boot sound now, at bootSoundVolume, whatever bootSound says: {where_}")
+                                } else {
+                                    format!("No boot sound to play: Nagare ships none. Put your own at {where_} (cargo xtask boot-sound makes it from your own copy of the firmware's coldboot_stereo.ac3)")
+                                };
+                                if play_button(ui, there, "Play the boot sound").on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+                                    actions.boot_sound_now = true;
                                 }
                             }
                             if section.keys[0] == "epilepsyWarning" {
@@ -733,6 +1012,7 @@ impl Panel {
                 }
             });
             self.scroll_hint(ui, &out);
+            self.scroll_tick(&out);
         };
         // Over the blur, the frames are left clear: the blur lays its own tint.
         if standalone {
@@ -805,6 +1085,70 @@ impl Panel {
         }
     }
 
+    /// Every way the picture departs from the console's now: the enhancements that act (`settings::departures`), then
+    /// the console's own settings changed by hand. Each names its setting and value, and takes the panel there.
+    fn departures(&mut self, ui: &mut egui::Ui, native: &NativeSettings, particles: &ParticleSettings, wave: &WaveSettings, firmware: bool) {
+        let mut rows: Vec<(String, &'static str, &'static str)> = Vec::new();
+        // Without a firmware the backdrop and the sparkles are Nagare's fits of its textures.
+        if !firmware {
+            rows.push(("no firmware: fitted backdrop and sparkles".to_string(), "Scene", ""));
+        }
+        let place = |layout: &'static [Section], key: &str| layout.iter().find(|s| s.keys.contains(&key)).map(|s| (s.tab, s.section));
+        let shown = |meta: Option<&Meta>, v: f64| match meta.and_then(|m| m.options.and_then(|o| o.iter().find(|(x, _)| (x - v).abs() < 1e-9))) {
+            Some((_, label)) => label.to_string(),
+            None => format!("{}", (v * 1e4).round() / 1e4),
+        };
+        for (d, v) in crate::settings::departures(native) {
+            if let Some((tab, section)) = place(NATIVE_LAYOUT, d.key) {
+                rows.push((format!("{}: {}", d.key, shown(meta_of(NATIVE_META, d.key), v)), tab, section));
+            }
+        }
+        let by_hand = |layout: &'static [Section], src: &Source, get: &dyn Fn(&str) -> Option<f64>, meta: &'static [Meta], rows: &mut Vec<(String, &'static str, &'static str)>| {
+            for s in layout {
+                for k in s.keys.iter().filter(|k| src.rows.get(*k).is_some_and(|r| r.by_hand)) {
+                    if let Some(v) = get(k) {
+                        rows.push((format!("{k}: {}", shown(meta_of(meta, k), v)), s.tab, s.section));
+                    }
+                }
+            }
+        };
+        let enhancements = rows.len();
+        by_hand(WAVE_LAYOUT, &self.wave, &|k| wave.get(k), WAVE_META, &mut rows);
+        by_hand(PARTICLE_LAYOUT, &self.particles, &|k| particles.get(k), PARTICLE_META, &mut rows);
+        let title = if rows.is_empty() { "Drawn as the console draws it".to_string() } else { format!("Departures from the console: {}", rows.len()) };
+        egui::CollapsingHeader::new(RichText::new(title).strong())
+            .id_salt("departures")
+            .default_open(false)
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.label(RichText::new("Every enhancement is off and no console setting is changed.").weak());
+                    return;
+                }
+                // Two groups, each a run of chips: the enhancements, then the console's settings changed by hand.
+                for (heading, group) in [("Nagare's enhancements", &rows[..enhancements]), ("Console settings changed by hand", &rows[enhancements..])] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    ui.label(RichText::new(heading).weak().small());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for (text, tab, section) in group {
+                            let response = ui.add(egui::Button::new(RichText::new(text).small())).on_hover_text(if section.is_empty() { format!("Go to {tab}") } else { format!("Go to {tab}, {section}") });
+                            if response.clicked() {
+                                if let Some(t) = TABS.iter().position(|t| t == tab) {
+                                    if self.tab != t {
+                                        crate::ui_sound::play(crate::ui_sound::Ui::Tab);
+                                    }
+                                    self.tab = t;
+                                }
+                                self.scroll_to = Some(*section).filter(|s| !s.is_empty());
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
     fn tab_changes(&self, tab: &str) -> usize {
         let count = |layout: &[Section], src: &Source| -> usize {
             layout.iter().filter(|s| s.tab == tab).map(|s| src.changed(s.keys)).sum()
@@ -840,13 +1184,13 @@ impl Panel {
             });
         }
         for section in PARTICLE_LAYOUT.iter().filter(|s| s.tab == tab) {
-            sliders(ui, section, "", PARTICLE_META, &mut self.particles, particles, &[]);
+            sliders(ui, section, "", PARTICLE_META, &mut self.particles, particles, &[], None, &mut None);
             if section.section == "Iridescence" {
                 self.palette(ui, ctx, scene);
             }
         }
         for section in WAVE_LAYOUT.iter().filter(|s| s.tab == tab) {
-            sliders(ui, section, "", WAVE_META, &mut self.wave, wave, &[]);
+            sliders(ui, section, "", WAVE_META, &mut self.wave, wave, &[], None, &mut None);
         }
     }
 
@@ -1055,6 +1399,109 @@ impl Title {
 }
 
 /// The console's settings' heading.
+/// The Scene tab's Firmware: which of the user's own firmware Nagare reads, where it came from, and the buttons that
+/// change it.
+fn firmware_status(ui: &mut egui::Ui, f: &crate::firmware::Firmware, actions: &mut Actions, asked: &mut Option<String>) {
+    use crate::firmware::{show, Status};
+    ui.add_space(4.0);
+    ui.label(RichText::new("Firmware").size(20.0).strong()).on_hover_text(
+        "The console's own files, from the system software you installed in RPCS3. Nagare copies the few it uses into its local app data, in the firmware's own folders, and reads them there - so RPCS3 can move or go. Nothing is downloaded, uploaded or shared",
+    );
+    let pitch = "Nagare can draw with the console's own pixels - its month backdrops today - read from the system software you installed in RPCS3. Nothing is downloaded or shared.";
+    let found = matches!(f.status, Status::Found(..));
+    match &f.status {
+        Status::Found(fw, from) => {
+            let version = fw.version.as_deref().map_or_else(|| "System software, version unstated".to_string(), |v| format!("System software {v}"));
+            ui.label(RichText::new(version).strong());
+            let copy = crate::firmware::store().map_or_else(String::new, |p| show(&p));
+            // Where it came from, when the config knows; where Nagare keeps it, always.
+            let text = match from {
+                Some(p) => format!("Copied from {}, kept in {copy}", show(p)),
+                None => format!("Kept in {copy}"),
+            };
+            ui.label(RichText::new(text).weak().small());
+        }
+        Status::Working => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading your firmware...");
+            });
+        }
+        Status::Missing => {
+            ui.label(RichText::new("No firmware found.").strong());
+            ui.label(RichText::new(pitch).weak());
+        }
+        Status::Off => {
+            ui.label(RichText::new("Not reading any firmware.").strong());
+            ui.label(RichText::new(pitch).weak());
+        }
+        Status::Broken(p, e) => {
+            ui.label(RichText::new("No firmware Nagare can read there.").strong());
+            ui.label(RichText::new(format!("{}: {e}", show(p))).weak().small());
+        }
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!f.working() && !f.picking(), |ui| {
+            let choose = if found { "Change..." } else { "Choose folder..." };
+            if ui.button(choose).on_hover_text("Your RPCS3 folder, or its dev_flash").clicked() {
+                actions.firmware_choose = true;
+            }
+            if ui.button("Look again").on_hover_text("Looks where RPCS3 usually lives, and copies what Nagare uses afresh").clicked() {
+                actions.firmware_find = true;
+            }
+            if found && ui.button("Forget").on_hover_text("Deletes Nagare's copy; the scene goes back to Nagare's own fits").clicked() {
+                actions.firmware_forget = true;
+            }
+        });
+    });
+    if !found && !f.working() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(RichText::new("None yet? Sony still offers the ").weak().small());
+            let sony = "https://www.playstation.com/en-us/support/hardware/ps3/system-software/";
+            link(ui, RichText::new("system software update").small(), sony, asked);
+            ui.label(RichText::new(" free, and ").weak().small());
+            link(ui, RichText::new("RPCS3").small(), "https://rpcs3.net/quickstart", asked);
+            ui.label(RichText::new(" installs it: File > Install Firmware.").weak().small());
+        });
+    }
+}
+
+/// Software Update's controls, right to left from the row's right end: the channel picked, if changed, and how wide
+/// they came out.
+fn software_update(ui: &mut egui::Ui, update_auto: &mut bool, channel: u8, actions: &mut Actions) -> (Option<u8>, f32) {
+    let out = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let start = ui.cursor().right();
+        if ui
+            .button("Reinstall")
+            .on_hover_text("Download the channel's version (the stable one, or the latest release) from GitHub and install it now, even if this copy already is that version (or newer): a repair, or a way back to it.\nIt is checked as any update is: only the release key's signed files install. Only a copy the installer installed can do it.")
+            .clicked()
+        {
+            actions.reinstall_update = true;
+        }
+        if ui.button("Check now").on_hover_text("Check GitHub for a newer version now, and install it if there is one").clicked() {
+            actions.check_update = true;
+        }
+        ui.checkbox(update_auto, "Auto-check").on_hover_text(
+            "Check GitHub for a newer version every day or two (the first check a while after Nagare starts), and install it by itself.\nNothing about you or your PC is sent: only the request.",
+        );
+        // The channel, updateChannel: the stable tag, or the newest release published.
+        let mut picked = channel;
+        egui::ComboBox::from_id_salt("update-channel")
+            .selected_text(if channel == 0 { "Stable" } else { "Latest release" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut picked, 0, "Stable");
+                ui.selectable_value(&mut picked, 1, "Latest release");
+            })
+            .response
+            .on_hover_text("Which version to update to. Stable: the one the repository's update/stable.txt names. Latest release: the newest release published on GitHub, as soon as it is out. Either way only the release key's signed files install.");
+        ui.label("Software Update:");
+        ((picked != channel).then_some(picked), start - ui.min_rect().left())
+    });
+    out.inner
+}
+
 fn console_heading(ui: &mut egui::Ui) {
     ui.label(RichText::new("Console-original knobs").size(20.0).strong())
         .on_hover_text("The console's own parameters, as its files and code hold them, which the scene's sets write");
@@ -1097,7 +1544,8 @@ const MONTH_NAMES: [&str; 12] =
 
 /// The panel's top: the graphics API, the clock the scene reads, with its override, the perf overlay's levels, the AE
 /// toggle, the launch arguments and the config's place.
-fn header_controls(ui: &mut egui::Ui, h: &mut Header, ae_on: bool, hide_gpu: bool) -> HeaderActions {
+#[allow(clippy::too_many_arguments)]
+fn header_controls(ui: &mut egui::Ui, h: &mut Header, ae_on: bool, hide_gpu: bool, knob: Option<&AeKnob>, highlight: Option<(std::time::Instant, u8)>, locked: (bool, bool), live: Option<&Live>) -> HeaderActions {
     let mut pressed = HeaderActions::default();
     egui::Grid::new("header").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
         ui.label("Graphics");
@@ -1197,21 +1645,76 @@ fn header_controls(ui: &mut egui::Ui, h: &mut Header, ae_on: bool, hide_gpu: boo
         });
         ui.end_row();
 
-        ui.label("Perf overlay").on_hover_text("1: frame time and rate. 2: each stage's CPU and GPU time, the pacing and the simulations. 3: a graph of the last frames.\nThe overlay's own cost is shown with it. --perf-overlay N sets it at launch");
+        ui.label("Overlays").on_hover_text("Perf: 1 frame time and rate, 2 each stage's CPU and GPU time, the pacing and the simulations, 3 a graph of the last frames - the overlay's own cost shown with it, and the settings window's as a solid band; --perf-overlay N sets it at launch. Metering: auto exposure's.\nThe Post tab switches the metering overlay on while it is open, and Resources the perf overlay at 3 with Nagare-maru; each puts back what was set when it is left. Clicking either while one of those tabs shows locks it as chosen, shown as Locked, so that neither tab touches it until it is turned off");
         ui.horizontal(|ui| {
-            for (level, label) in [(0u8, "Off"), (1, "1"), (2, "2"), (3, "3")] {
-                ui.selectable_value(h.perf_level, level, label);
-            }
-            ui.checkbox(h.maru, "maru-time").on_hover_text(
-                "Nagare-maru, the little steamboat that rides the music - its waves the bass, its nods the kicks - in the perf overlay at every level, with what drawing it takes. Kept in the config",
-            );
+            let lock_hint = "Locked as chosen: clicked while the Post or Resources tab showed, so neither tab switches it or puts it back. Turning it off unlocks it";
+            let perf = ui
+                .horizontal(|ui| {
+                    ui.label("Perf");
+                    for (level, label) in [(0u8, "Off"), (1, "1"), (2, "2"), (3, "3")] {
+                        pressed.lock_perf |= ui.selectable_value(h.perf_level, level, label).clicked();
+                    }
+                    pressed.lock_perf |= ui
+                        .checkbox(h.maru, "maru-time")
+                        .on_hover_text(
+                            "Nagare-maru, the little steamboat that rides the music - its waves the bass, its nods the kicks - in the perf overlay at every level, with what drawing it takes. Kept in the config",
+                        )
+                        .clicked();
+                    if locked.0 && *h.perf_level != 0 {
+                        ui.label(RichText::new("Locked").color(AMBER).small()).on_hover_text(lock_hint);
+                    }
+                })
+                .response
+                .rect;
             ui.separator();
-            let ae = ui.selectable_label(ae_on, RichText::new("AE").strong()).on_hover_text(
-                "Auto exposure: raises the exposure, by at most its Max boost, while the screen's peak stays below its target. The exposure setting itself is left to the scene. Its knobs are on the Post tab",
-            );
-            pressed.ae = ae.clicked();
+            let metering = ui
+                .horizontal(|ui| {
+                    let hint = if h.software {
+                        "Not under the software renderer, which does not draw the metering overlay."
+                    } else {
+                        "The metering overlay: auto exposure's zones over the frame in a false colour against its target, a histogram of what it metered, its readout and verdict, and the last half minute of its boost. Apart from the perf overlay; both can be on. --metering-overlay switches it on at launch"
+                    };
+                    pressed.lock_metering |= ui
+                        .add_enabled(!h.software, egui::Checkbox::new(h.metering, "Metering (AE, histogram)"))
+                        .on_hover_text(hint)
+                        .on_disabled_hover_text(hint)
+                        .clicked();
+                    if locked.1 && *h.metering {
+                        ui.label(RichText::new("Locked").color(AMBER).small()).on_hover_text(lock_hint);
+                    }
+                })
+                .response
+                .rect;
+            glow(ui, highlight, 2, perf);
+            glow(ui, highlight, 1, metering);
+        });
+        ui.end_row();
+
+        ui.label("AE").on_hover_text(
+            "Auto exposure: moves the exposure so that what it meters - the picture's average, or its highlights - sits at its target, within its limits. The exposure setting itself is left to the scene. The target knob here is the meter's own; the rest are on the Post tab",
+        );
+        ui.horizontal(|ui| {
+            let mut on = ae_on;
+            if ui.checkbox(&mut on, "On").changed() {
+                pressed.ae = true;
+            }
             if ae_on {
-                ui.label(RichText::new(format!("{:+.3}", h.ae_state.1)).weak().monospace());
+                ui.label(RichText::new(format!("{:+.3}", h.ae_state.boost)).weak().monospace()).on_hover_text("What auto exposure adds to the exposure now");
+            }
+            if let Some(k) = knob {
+                ui.label(RichText::new(k.key).weak()).on_hover_text(k.help);
+                let mut v = k.value;
+                ui.spacing_mut().slider_width = 110.0;
+                let slider = ui.add(egui::Slider::new(&mut v, k.min..=k.max).step_by(k.step).max_decimals(2).clamping(egui::SliderClamping::Never)).on_hover_text(k.help);
+                if slider.changed() {
+                    pressed.ae_target = Some(v);
+                }
+                if let Some(l) = live {
+                    knob_strip(ui, &slider, k, l);
+                }
+            }
+            if ui.button("Go to AE settings").on_hover_text("The Post tab, at auto exposure's knobs").clicked() {
+                pressed.go_ae = true;
             }
         });
         ui.end_row();
@@ -1298,9 +1801,10 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 /// What auto exposure reads now, under its knobs on the Post tab.
-fn ae_readout(ui: &mut egui::Ui, enabled: bool, (peak, boost): (Option<f64>, f64), exposure: f64) {
-    let reading = match peak {
-        Some(p) => format!("peak {p:.2} · exposure {exposure:.3} {boost:+.3}"),
+fn ae_readout(ui: &mut egui::Ui, enabled: bool, r: crate::auto_exposure::Reading, exposure: f64) {
+    let (boost, slow) = (r.boost, r.slow);
+    let reading = match r.peak {
+        Some(p) => format!("peak {p:.2} · exposure {exposure:.3} {boost:+.3} · long-term {slow:+.2}"),
         None if enabled => "measuring...".to_string(),
         None => format!("exposure {exposure:.3} {boost:+.3}"),
     };
@@ -1342,10 +1846,8 @@ fn scene_controls(ui: &mut egui::Ui, scene: &mut Scene) {
 
 /// Whether a setting shows: its meta's `when`, if any, holds, and so does the setting it names, and so on up.
 fn visible<P: Params>(metas: &'static [Meta], settings: &P, key: &str) -> bool {
-    match meta_of(metas, key).and_then(|m| m.when) {
-        None => true,
-        Some((on, values)) => settings.get(on).is_some_and(|v| values.contains(&v)) && visible(metas, settings, on),
-    }
+    let Some(m) = meta_of(metas, key) else { return true };
+    [m.when, m.when2].into_iter().flatten().all(|(on, values)| settings.get(on).is_some_and(|v| values.contains(&v)) && visible(metas, settings, on))
 }
 
 /// When the music theme comes on by itself, under its section.
@@ -1374,7 +1876,9 @@ fn note(ui: &mut egui::Ui, section: &str) {
 }
 
 /// A section's sliders, in a grid: the label, in its mark's colour, with the meta's help; the slider; the padlock, for
-/// a setting the scene's sets write; Reset.
+/// a setting the scene's sets write; Reset. Under auto exposure's knobs, with `live`, what it is doing (ae_feedback);
+/// `scroll_to` names a section to bring to the top as it is laid out, once.
+#[allow(clippy::too_many_arguments)]
 fn sliders<P: Params>(
     ui: &mut egui::Ui,
     section: &Section,
@@ -1383,6 +1887,8 @@ fn sliders<P: Params>(
     src: &mut Source,
     settings: &mut P,
     held: &[&'static str],
+    live: Option<&Live>,
+    scroll_to: &mut Option<&'static str>,
 ) {
     let keys: Vec<&'static str> = section
         .keys
@@ -1395,7 +1901,7 @@ fn sliders<P: Params>(
     }
     ui.add_space(4.0);
     let title = RichText::new(format!("{prefix}{}", section.section)).size(15.0).strong();
-    egui::CollapsingHeader::new(title).id_salt(section.section).default_open(true).show(ui, |ui| {
+    let shown = egui::CollapsingHeader::new(title).id_salt(section.section).default_open(true).show(ui, |ui| {
     note(ui, section.section);
     // The slider takes what the label, its value, the padlock and Reset leave.
     // The labels' column as wide as the section's longest name, never narrower than LABEL_WIDTH, so that none is cut.
@@ -1450,7 +1956,9 @@ fn sliders<P: Params>(
                 )
                 .inner;
             if let Some(m) = meta {
-                if held {
+                if held && crate::SOFTWARE_UNDRAWN.iter().any(|(u, _)| *u == key) {
+                    label.on_hover_text(format!("Not in effect: the software renderer does not draw it, the value kept for the others.\n\n{}", m.help));
+                } else if held {
                     label.on_hover_text(format!("Not in effect: the software renderer draws without it (Resources' softwareLite), the value kept for the others.\n\n{}", m.help));
                 } else {
                     label.on_hover_text(m.help);
@@ -1485,19 +1993,27 @@ fn sliders<P: Params>(
                         });
                 }
                 None => {
-                    let (min, max, step, dec) = match meta {
-                        Some(m) => (m.min, m.max, m.step, m.decimals),
+                    let (min, max, step, dec, log) = match meta {
+                        Some(m) => (m.min, m.max, m.step, m.decimals, m.log),
                         None => {
                             let span = before.abs().max(1.0) * 2.0;
-                            (-span, span, 0.0, 4)
+                            (-span, span, 0.0, 4, false)
                         }
                     };
                     ui.add(
                         egui::Slider::new(value, min..=max)
                             .step_by(step)
+                            .logarithmic(log)
+                            .smallest_positive(if step > 0.0 { step } else { 1e-6 })
                             .max_decimals(dec.max(2))
                             .clamping(egui::SliderClamping::Never),
                     );
+                }
+            }
+            // A reason's volume plays its sound beside it, at that volume.
+            if let Some(reason) = crate::ui_sound::Ui::of_key(key) {
+                if play_button(ui, true, "").on_hover_text("Play it").clicked() {
+                    crate::ui_sound::preview(reason);
                 }
             }
             });
@@ -1535,6 +2051,9 @@ fn sliders<P: Params>(
                 row.by_hand = false;
             }
             ui.end_row();
+            if let Some(l) = live {
+                ae_feedback(ui, key, l, ui.spacing().slider_width);
+            }
             // A stacked pair's second choice, under the first.
             if let (true, Some(&(v, l))) = (stacked, meta.and_then(|m| m.options).and_then(|o| o.get(1))) {
                 ui.label("");
@@ -1570,6 +2089,248 @@ fn sliders<P: Params>(
     });
     }
     });
+    if *scroll_to == Some(section.section) {
+        shown.header_response.scroll_to_me(Some(egui::Align::TOP));
+        *scroll_to = None;
+    }
+}
+
+/// A play button, `text` after its symbol: the XMB's own play symbol from the firmware (audioplayer_plugin.rco's
+/// `tex_cp_play`), or ▶ without one.
+fn play_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let icon = crate::ui_sound::firmware().and_then(|assets| {
+        let image = assets.play_icon.as_ref()?;
+        // Uploaded once for each firmware read.
+        let id = egui::Id::unique(format!("play symbol {}", std::sync::Arc::as_ptr(&assets) as usize));
+        let ctx = ui.ctx().clone();
+        let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+            // The triangle alone, in a square: the texture holds it small, in a wide clear margin.
+            let (w, h) = (image.width, image.height);
+            let lit = |x: usize, y: usize| image.rgba[(y * w + x) * 4 + 3] > 8;
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+            for y in 0..h {
+                for x in (0..w).filter(|&x| lit(x, y)) {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+            }
+            let side = (x1.saturating_sub(x0)).max(y1.saturating_sub(y0)).max(1);
+            let (ox, oy) = (x0 as isize - ((side - (x1 - x0).min(side)) / 2) as isize, y0 as isize - ((side - (y1 - y0).min(side)) / 2) as isize);
+            let mut square = vec![0u8; side * side * 4];
+            for y in 0..side {
+                for x in 0..side {
+                    let (sx, sy) = (ox + x as isize, oy + y as isize);
+                    if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                        let from = (sy as usize * w + sx as usize) * 4;
+                        square[(y * side + x) * 4..][..4].copy_from_slice(&image.rgba[from..from + 4]);
+                    }
+                }
+            }
+            let pixels = egui::ColorImage::from_rgba_unmultiplied([side, side], &square);
+            let t = ctx.load_texture("play symbol", pixels, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+            t
+        });
+        Some(texture)
+    });
+    let button = match icon {
+        Some(texture) => {
+            // The symbol at the text's height, lit as the text is.
+            let side = ui.text_style_height(&egui::TextStyle::Button) * 0.8;
+            let symbol = egui::Image::new(egui::load::SizedTexture::new(texture.id(), egui::vec2(side, side))).tint(ui.visuals().text_color());
+            if text.is_empty() { egui::Button::image(symbol) } else { egui::Button::image_and_text(symbol, text) }
+        }
+        None if text.is_empty() => egui::Button::new("▶"),
+        None => egui::Button::new(format!("▶ {text}")),
+    };
+    ui.add_enabled(enabled, button)
+}
+
+/// A pulsing frame around a control for a few seconds: what a tab just switched on (tab_overlays).
+fn glow(ui: &egui::Ui, highlight: Option<(std::time::Instant, u8)>, which: u8, rect: egui::Rect) {
+    let Some((since, w)) = highlight else { return };
+    let t = since.elapsed().as_secs_f32();
+    if w != which || t > GLOW_SEC {
+        return;
+    }
+    let a = (0.55 + 0.45 * (t * 7.0).sin()) * (1.0 - t / GLOW_SEC);
+    ui.painter().rect_stroke(rect.expand(3.0), 4.0, egui::Stroke::new(2.0, AMBER.gamma_multiply(a)), egui::StrokeKind::Outside);
+    ui.ctx().request_repaint();
+}
+
+/// What auto exposure is doing, under the knob it concerns, in the metering overlay's terms (metering.rs): a row of
+/// the section's grid under the knob's - the target's bar and verdict, the boost in its limits, the band's histogram,
+/// the deadband's hold, the long-term shift, the pull.
+fn ae_feedback(ui: &mut egui::Ui, key: &str, l: &Live, width: f32) {
+    use crate::metering;
+    let (r, look) = (&l.reading, l.look);
+    let mono = |s: String| RichText::new(s).weak().monospace().small();
+    if key == "grainShutter" {
+        ui.label("");
+        ui.label(mono(format!("at {:.0} fps: {:+.2} stops over the base rate, the dark's grain x{:.2}", l.fps, l.stops, 2f32.powf(l.stops))));
+        ui.label("");
+        ui.label("");
+        ui.end_row();
+        return;
+    }
+    if !look.enabled {
+        return;
+    }
+    let aimed = look.target - look.long_range * r.slow as f32;
+    let what = if look.meter == 1 { "mean" } else { "peak" };
+    let row = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.label("");
+        ui.vertical(|ui| body(ui));
+        ui.label("");
+        ui.label("");
+        ui.end_row();
+    };
+    match key {
+        "aeMeanTarget" | "aeHighlightTarget" | "aeLuminanceTarget" => row(ui, &mut |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            match l.snapshot {
+                Some(s) => metering::Metering::histogram(ui, look, s),
+                None => {
+                    ui.label(mono("waiting for a reading...".into()));
+                }
+            }
+            target_bar(ui, width, look, r, l.snapshot);
+            let text = match r.peak {
+                Some(p) => format!("{what} {p:.3} · aiming at {aimed:.3} · {}", metering::verdict(r, look, aimed)),
+                None => "measuring...".into(),
+            };
+            ui.label(mono(text));
+        }),
+        "aeMaxPull" => row(ui, &mut |ui| {
+            boost_bar(ui, width, look, r);
+            let b = r.boost as f32;
+            let share = if b >= 0.0 { b / look.max_push.max(1e-3) } else { -b / look.max_pull.max(1e-3) };
+            ui.label(mono(format!("boost {b:+.3}: {:.0} % of the {}", share * 100.0, if b >= 0.0 { "push" } else { "pull" })));
+        }),
+        "aeMeanDeadband" => row(ui, &mut |ui| {
+            let text = match r.peak {
+                Some(p) => {
+                    let e = aimed - p as f32;
+                    if e.abs() < look.deadband {
+                        format!("the mean is {e:+.3} from the target: within the deadband, holding")
+                    } else {
+                        format!("the mean is {e:+.3} from the target: outside the deadband, moving")
+                    }
+                }
+                None => "measuring...".into(),
+            };
+            ui.label(mono(text));
+        }),
+        "aeLongTermRange" => row(ui, &mut |ui| {
+            ui.label(mono(format!("long-term stage {:+.2}: the target moved by {:+.3}, to {aimed:.3}", r.slow, aimed - look.target)));
+        }),
+        "aePullAbove" => row(ui, &mut |ui| {
+            let text = match r.peak {
+                Some(p) if (p as f32) >= look.pull_above => format!("peak {p:.3}: past the pull, pulling"),
+                Some(p) => format!("peak {p:.3}: {:.3} under the pull", look.pull_above - p as f32),
+                None => "measuring...".into(),
+            };
+            ui.label(mono(text));
+        }),
+        _ => {}
+    }
+}
+
+/// The AE row's target knob wearing the meter's picture, small: the knob's scale along the rail in the overlay's false
+/// colour, the band the average is taken over shaded, the target and the reading as ticks, and the handle drawn again
+/// over it all.
+fn knob_strip(ui: &egui::Ui, slider: &egui::Response, k: &AeKnob, l: &Live) {
+    use egui::{Pos2, Rect, Stroke};
+    let (look, r) = (l.look, &l.reading);
+    if !look.enabled {
+        return;
+    }
+    // The slider's response spans its value box too: the rail is the slider's width at the left, as tall as egui's
+    // body text or its interact height, whichever is more.
+    let thickness = ui.text_style_height(&egui::TextStyle::Body).max(ui.spacing().interact_size.y);
+    let rect = Rect::from_center_size(Pos2::new(slider.rect.left() + ui.spacing().slider_width / 2.0, slider.rect.center().y), egui::vec2(ui.spacing().slider_width, thickness));
+    // egui's slider: the handle's radius is the height over 2.5, and the rail runs between the handle's end places.
+    let radius = rect.height() / 2.5;
+    let (x0, x1) = (rect.left() + radius, rect.right() - radius);
+    let x_of = |v: f64| x0 + (((v - k.min) / (k.max - k.min)).clamp(0.0, 1.0) as f32) * (x1 - x0);
+    let half = (ui.spacing().slider_rail_height / 2.0).max(1.5);
+    let rail = Rect::from_min_max(Pos2::new(rect.left(), rect.center().y - half), Pos2::new(rect.right(), rect.center().y + half));
+    let p = ui.painter();
+    let steps = 40;
+    for i in 0..steps {
+        let v0 = k.min + (k.max - k.min) * i as f64 / steps as f64;
+        let v1 = k.min + (k.max - k.min) * (i + 1) as f64 / steps as f64;
+        let c = crate::metering::false_colour(((v0 + v1) * 0.5) as f32, look).gamma_multiply(0.7);
+        p.rect_filled(Rect::from_min_max(Pos2::new(x_of(v0), rail.top()), Pos2::new(x_of(v1), rail.bottom())), 0.0, c);
+    }
+    if look.meter == 1 {
+        if let Some(s) = l.snapshot.filter(|s| !s.blocks_mean.is_empty()) {
+            let mut sorted: Vec<f32> = s.blocks_mean.iter().map(|&v| crate::metering::encode(v)).collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let at = |share: f32| sorted[((share * (sorted.len() - 1) as f32).round() as usize).min(sorted.len() - 1)] as f64;
+            p.rect_filled(Rect::from_min_max(Pos2::new(x_of(at(look.mean_low)), rail.top() - 1.0), Pos2::new(x_of(at(look.mean_high)), rail.bottom() + 1.0)), 0.0, Color32::from_white_alpha(70));
+        }
+    }
+    let aimed = k.value - (look.long_range * r.slow as f32) as f64;
+    let tick = |v: f64, c: Color32| p.line_segment([Pos2::new(x_of(v), rect.top() + 2.0), Pos2::new(x_of(v), rect.bottom() - 2.0)], Stroke::new(2.0, c));
+    tick(aimed, Color32::from_rgb(140, 230, 140));
+    if let Some(m) = r.peak {
+        tick(m, Color32::from_rgb(255, 200, 110));
+    }
+    let visuals = ui.style().interact(slider);
+    p.circle(Pos2::new(x_of(k.value), rect.center().y), radius + visuals.expansion, visuals.bg_fill, visuals.fg_stroke);
+}
+
+/// A bar of the display's scale, 0 to the range, in the overlay's false colour against the target: the band the
+/// average is taken over (from the snapshot) and the deadband about the target under Average, the pull under
+/// Highlights, the target's mark (green) and the metered mark (amber).
+fn target_bar(ui: &mut egui::Ui, width: f32, look: &crate::metering::Look, r: &crate::auto_exposure::Reading, s: Option<&crate::metering::Snapshot>) {
+    use egui::{Pos2, Rect, Stroke};
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, Color32::from_black_alpha(120));
+    let range = look.range.max(1.0);
+    let x = |v: f32| rect.left() + (v / range).clamp(0.0, 1.0) * rect.width();
+    let steps = 48;
+    for i in 0..steps {
+        let (v0, v1) = (i as f32 / steps as f32 * range, (i + 1) as f32 / steps as f32 * range);
+        let c = crate::metering::false_colour((v0 + v1) * 0.5, look).gamma_multiply(0.55);
+        p.rect_filled(Rect::from_min_max(Pos2::new(x(v0), rect.bottom() - 5.0), Pos2::new(x(v1), rect.bottom() - 1.0)), 0.0, c);
+    }
+    let aimed = look.target - look.long_range * r.slow as f32;
+    let band = |a: f32, b: f32, c: Color32| p.rect_filled(Rect::from_min_max(Pos2::new(x(a), rect.top() + 1.0), Pos2::new(x(b), rect.bottom() - 6.0)), 0.0, c);
+    if look.meter == 1 {
+        if let Some(s) = s.filter(|s| !s.blocks_mean.is_empty()) {
+            let mut sorted: Vec<f32> = s.blocks_mean.iter().map(|&v| crate::metering::encode(v)).collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let at = |share: f32| sorted[((share * (sorted.len() - 1) as f32).round() as usize).min(sorted.len() - 1)];
+            band(at(look.mean_low), at(look.mean_high), Color32::from_white_alpha(36));
+        }
+        band(aimed - look.deadband, aimed + look.deadband, Color32::from_rgba_unmultiplied(140, 230, 140, 50));
+    }
+    let line = |v: f32, c: Color32, w: f32| p.line_segment([Pos2::new(x(v), rect.top() + 1.0), Pos2::new(x(v), rect.bottom() - 1.0)], Stroke::new(w, c));
+    if look.meter == 0 {
+        line(look.pull_above, Color32::from_rgb(255, 120, 110), 1.0);
+    }
+    line(aimed, Color32::from_rgb(140, 230, 140), 2.0);
+    if let Some(m) = r.peak {
+        line(m as f32, Color32::from_rgb(255, 200, 110), 2.0);
+    }
+}
+
+/// The boost within its limits, -aeMaxPull to +aeMaxPush: 0 marked, the boost filled from it, green a push, red a pull.
+fn boost_bar(ui: &mut egui::Ui, width: f32, look: &crate::metering::Look, r: &crate::auto_exposure::Reading) {
+    use egui::{Pos2, Rect, Stroke};
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, Color32::from_black_alpha(120));
+    let span = (look.max_push + look.max_pull).max(1e-3);
+    let x = |v: f32| rect.left() + ((v + look.max_pull) / span).clamp(0.0, 1.0) * rect.width();
+    let b = r.boost as f32;
+    let (x0, x1) = (x(0.0), x(b));
+    let colour = if b >= 0.0 { Color32::from_rgb(140, 230, 140) } else { Color32::from_rgb(255, 120, 110) };
+    p.rect_filled(Rect::from_min_max(Pos2::new(x0.min(x1), rect.top() + 2.0), Pos2::new(x0.max(x1), rect.bottom() - 2.0)), 0.0, colour.gamma_multiply(0.8));
+    p.line_segment([Pos2::new(x0, rect.top() + 1.0), Pos2::new(x0, rect.bottom() - 1.0)], Stroke::new(1.0, Color32::from_white_alpha(160)));
 }
 
 /// Season Pass's months: a swatch of each month's backdrop - its day's texture over its night's, as the fits in
@@ -1726,7 +2487,14 @@ fn style(ctx: &egui::Context, scale: f64) {
     if (ctx.zoom_factor() - zoom).abs() > 1e-3 {
         ctx.set_zoom_factor(zoom);
     }
+    // Rodin, the firmware's, for all but the monospace while its fonts are on; egui's own otherwise.
+    let family = nagare_scene::firmware::font_family(ctx, nagare_scene::firmware::Weight::Regular).unwrap_or(egui::FontFamily::Proportional);
     ctx.global_style_mut(|s| {
+        for style in [egui::TextStyle::Small, egui::TextStyle::Body, egui::TextStyle::Button, egui::TextStyle::Heading] {
+            if let Some(font) = s.text_styles.get_mut(&style) {
+                font.family = family.clone();
+            }
+        }
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;

@@ -57,8 +57,8 @@ const STUDIO_KEY_X: f32 = -0.45;
 const ASKEW: f32 = 0.03;
 /// The camera the wave and the particles are seen by: half its vertical field of view's tangent (53 degrees), and its
 /// eye's z; the ball hangs at BALL_DEPTH.
-const TAN_HALF_FOV: f32 = 0.498_581_7;
-const EYE_Z: f32 = 2.0;
+pub(crate) const TAN_HALF_FOV: f32 = 0.498_581_7;
+pub(crate) const EYE_Z: f32 = 2.0;
 const BALL_DEPTH: f32 = 1.25;
 /// The rows of the finer tiling the spots come from, at a `discoTileSize` of 1: a real ball's thousands of tiles, where
 /// the drawn ball has ROWS' hundreds, so that the spots lie as thick on the scene as a real ball's do.
@@ -435,11 +435,14 @@ in vec4 aNormal;
 in vec2 aUv;
 uniform vec3 uClip;
 uniform vec2 uDolly;
+uniform mat4 uFourthWall;
+uniform bool uFourthWallOn;
 out vec3 vWorld;
 void main() {
   float p11 = uClip.x;
   vWorld = vec3(aPos.x * uClip.z / p11, aPos.y / p11, uClip.y - aPos.w);
-  gl_Position = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  vec4 pos = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  gl_Position = uFourthWallOn ? uFourthWall * pos : pos;
 }";
 
 pub const LIT_FS: &str = "#version 330 core
@@ -565,6 +568,9 @@ pub struct Disco {
     spot_table: (i32, Vec<SpotTile>),
     /// The pattern the ball projects: the frustum it is drawn through, and where its corners start in `out`.
     pub projector: Option<Projector>,
+    /// The share of the spots' light on the wave drawn through the wave's own shading (discoSpotsThroughWave,
+    /// wavelight.rs); the rest the lit wave's pass adds over the frame.
+    pub through: f32,
     /// The spots' tiling as the GPU draws it, an instance a tile (`instances`, two vec4s each: its latitude and
     /// longitude, its normal set askew, and its tint under each light, packed), made again - `instances_version` moving
     /// on - when the tiling or the palette changes; the palette it was tinted for. What each frame's pattern is drawn
@@ -578,12 +584,13 @@ pub struct Disco {
     /// The tiles the CPU follows for the beams and the spots in the air: a sample as large whatever their size.
     spot_sample: Vec<usize>,
     /// The frame's width over its height.
-    aspect: f32,
+    pub(crate) aspect: f32,
 }
 
 impl Default for Disco {
     fn default() -> Self {
         Disco {
+            through: 0.0,
             heavy: 0.0,
             dropped: false,
             by_hand: false,
@@ -997,7 +1004,8 @@ impl Disco {
         }
 
         let (w, h) = (f.width as f32, f.height as f32);
-        let radius = (s.disco_size_px.max(8.0) as f32) * 0.5;
+        // Its width: its share of the screen's height, the same on any screen.
+        let radius = (s.disco_size.max(0.1) as f32 / 100.0 * h).max(8.0) * 0.5;
         let anchor_x = (s.disco_x.clamp(0.0, 1.0) as f32 * w).clamp(radius, (w - radius).max(radius));
         let rest = radius + 0.09 * h + 30.0;
         // It comes down and goes up at an even pace, as a motor winds its cable.
@@ -1071,6 +1079,7 @@ impl Disco {
         let sun_colour = if with_sun { warm } else { [0.0; 3] };
         let floor = [self.beats as f32 % 64.0, 0.22 * s.disco_floor.max(0.0) as f32 * (0.7 + 0.3 * pulse), 0.0, 0.0];
         self.lights = Lights { key, key_colour, side, side_colour, sun, sun_colour, floor, time: (f.now % 1000.0) as f32 };
+        self.through = s.disco_spots_through_wave.clamp(0.0, 1.0) as f32;
 
         let fade = eased;
         let mut out = std::mem::take(&mut self.out);
@@ -1293,6 +1302,18 @@ impl Disco {
         ]
     }
 
+    /// The spots as the wave's own shading takes them (wavelight.rs): the projector, and the gain - the light's reach
+    /// and discoSpotsThroughWave's share in it. None while the ball throws none, or none of it goes that way.
+    pub fn spots_through(&self) -> Option<crate::wavelight::Spots> {
+        let p = self.projector?;
+        (self.ball.is_some() && self.through > 0.0 && !self.gobo_lights.is_empty() && !self.instances.is_empty()).then(|| crate::wavelight::Spots {
+            ball: p.ball,
+            axes: p.axes,
+            range: [p.lo[0], p.lo[1], p.hi[0], p.hi[1]],
+            gain: WAVE_GAIN * p.reach * self.through,
+        })
+    }
+
     /// The lit wave's uniforms: the projector, the light's gain, the scene's fade, and the eye's move (`wave::dolly_clip`).
     pub fn lit_uniforms(&self, fade: f32, gain: f32, dolly: [f32; 2]) -> Vec<(&'static str, Vec<f32>)> {
         let Some(p) = self.projector else { return Vec::new() };
@@ -1339,6 +1360,8 @@ pub struct DiscoGl {
     gobo_vao: glow::VertexArray,
     gobo_instances: glow::Buffer,
     gobo_version: u64,
+    /// Whether `bake` drew the pattern this frame.
+    baked: bool,
 }
 
 /// A quad's corners, -1 to 1, as a strip draws them.
@@ -1348,9 +1371,12 @@ pub const STRIP: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
 pub const GOBO: i32 = 1024;
 /// The lit wave's light, against the pattern's.
 pub const LIT_GAIN: f32 = 1.6;
+/// The pattern's light as a gain on the wave's own (wavelight.rs), against the pattern's: what makes a spot through
+/// the wave's shading about as bright as one the lit wave's pass adds.
+pub const WAVE_GAIN: f32 = 22.0;
 
 /// Sets a program's uniforms, each by how many floats it has.
-fn set(gl: &Gl, p: &Program, uniforms: &[(&'static str, Vec<f32>)]) {
+pub(crate) fn set(gl: &Gl, p: &Program, uniforms: &[(&'static str, Vec<f32>)]) {
     unsafe {
         for (name, v) in uniforms {
             let u = p.u(name);
@@ -1392,7 +1418,7 @@ impl DiscoGl {
             LIT_VS,
             LIT_FS,
             &["aPos", "aNormal", "aUv"],
-            &["uGobo", "uBall", "uPX", "uPY", "uPZ", "uRange", "uClip", "uDolly", "uGain", "uReach", "uFade"],
+            &["uGobo", "uBall", "uPX", "uPY", "uPZ", "uRange", "uClip", "uDolly", "uGain", "uReach", "uFade", "uFourthWall", "uFourthWallOn"],
         );
         unsafe {
             let vao = gl.create_vertex_array().expect("vertex array");
@@ -1434,7 +1460,46 @@ impl DiscoGl {
                 gobo_vao,
                 gobo_instances,
                 gobo_version: 0,
+                baked: false,
             }
+        }
+    }
+
+    /// Bakes the pattern the ball projects, a light at a time over every tile, into its target: before the wave is
+    /// drawn, which the pattern may light through its own shading (wavelight.rs), as the lit wave's pass does after.
+    /// The pattern's texture, if there is one this frame. Leaves blending off, as the passes after set their own.
+    pub fn bake(&mut self, gl: &Gl, disco: &Disco) -> Option<glow::Texture> {
+        self.baked = false;
+        if disco.ball.is_none() || disco.projector.is_none() || disco.gobo_lights.is_empty() || disco.instances.is_empty() {
+            return None;
+        }
+        unsafe {
+            if self.gobo_version != disco.instances_version {
+                self.gobo_version = disco.instances_version;
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.gobo_instances));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, crate::gl_util::as_bytes(&disco.instances), glow::STATIC_DRAW);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            }
+            let gobo = self.gobo.get_or_insert_with(|| Target::new(gl, GOBO, GOBO, true, glow::LINEAR));
+            gl.disable(glow::SCISSOR_TEST);
+            gl.enable(glow::BLEND);
+            gl.blend_equation(glow::FUNC_ADD);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gobo.fbo));
+            gl.viewport(0, 0, GOBO, GOBO);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.use_program(Some(self.gobo_program.prog));
+            gl.bind_vertex_array(Some(self.gobo_vao));
+            for k in 0..disco.gobo_lights.len() {
+                set(gl, &self.gobo_program, &disco.gobo_uniforms(k));
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, disco.instances.len() as i32);
+            }
+            gl.bind_vertex_array(None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.disable(glow::BLEND);
+            self.baked = true;
+            Some(gobo.tex)
         }
     }
 
@@ -1442,7 +1507,8 @@ impl DiscoGl {
     /// the wave's light buffer, its scale (one over its sub-frames) and the share of it the scene is drawn into, and
     /// `mesh` the wave's mesh as `spline.rs` draws it (its vertex array and index count), which the ball's light lights.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, gl: &Gl, disco: &Disco, width: i32, height: i32, fade: f32, wave: (glow::Texture, f32, f32), mesh: (glow::VertexArray, i32)) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, gl: &Gl, disco: &Disco, width: i32, height: i32, fade: f32, wave: (glow::Texture, f32, f32), mesh: (glow::VertexArray, i32), view: Option<&crate::fourth_wall::View>) {
         let Some(ball) = disco.ball else { return };
         if width <= 0 || height <= 0 {
             return;
@@ -1478,30 +1544,14 @@ impl DiscoGl {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, crate::gl_util::as_bytes(&disco.out), glow::STREAM_DRAW);
-            // The pattern the ball projects, a light at a time over every tile, then the wave lit by it.
-            if disco.projector.is_some() && !disco.gobo_lights.is_empty() && !disco.instances.is_empty() {
-                if self.gobo_version != disco.instances_version {
-                    self.gobo_version = disco.instances_version;
-                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.gobo_instances));
-                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, crate::gl_util::as_bytes(&disco.instances), glow::STATIC_DRAW);
-                }
-                let gobo = self.gobo.get_or_insert_with(|| Target::new(gl, GOBO, GOBO, true, glow::LINEAR));
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(gobo.fbo));
-                gl.viewport(0, 0, GOBO, GOBO);
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-                gl.use_program(Some(self.gobo_program.prog));
-                gl.bind_vertex_array(Some(self.gobo_vao));
-                for k in 0..disco.gobo_lights.len() {
-                    set(gl, &self.gobo_program, &disco.gobo_uniforms(k));
-                    gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, disco.instances.len() as i32);
-                }
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                gl.viewport(0, 0, width, height);
+            // The wave lit by the pattern the ball projects, which `bake` drew before the wave: the share of it not
+            // drawn through the wave's own shading.
+            if let (true, Some(gobo)) = (self.baked && disco.through < 1.0, self.gobo.as_ref()) {
                 let p = &self.lit;
                 gl.use_program(Some(p.prog));
                 let dolly = crate::wave::subframes().last().map_or(0.0, |s| s.0);
-                set(gl, p, &disco.lit_uniforms(fade, LIT_GAIN, crate::wave::dolly_clip(dolly)));
+                set(gl, p, &disco.lit_uniforms(fade, LIT_GAIN * (1.0 - disco.through), crate::wave::dolly_clip(dolly)));
+                crate::spline::set_fourth_wall(gl, p.u("uFourthWall"), p.u("uFourthWallOn"), view, width as f64 / height as f64, dolly);
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(gobo.tex));
                 gl.uniform_1_i32(p.u("uGobo"), 0);

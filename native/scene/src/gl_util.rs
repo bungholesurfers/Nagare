@@ -121,6 +121,25 @@ pub fn texture(
     }
 }
 
+/// A cube of RGBA floats, `side` to a side, in half floats on the GPU, read trilinearly and clamped to its edges: a
+/// lookup table.
+pub fn texture_3d(gl: &Gl, side: i32, data: Option<&[f32]>) -> glow::Texture {
+    unsafe {
+        let tex = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_3D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        let bytes = data.map(|d| std::slice::from_raw_parts(d.as_ptr() as *const u8, std::mem::size_of_val(d)));
+        gl.tex_image_3d(glow::TEXTURE_3D, 0, glow::RGBA16F as i32, side, side, side, 0, glow::RGBA, glow::FLOAT, glow::PixelUnpackData::Slice(bytes));
+        gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_3D, glow::TEXTURE_WRAP_R, glow::CLAMP_TO_EDGE as i32);
+        gl.bind_texture(glow::TEXTURE_3D, None);
+        tex
+    }
+}
+
 /// A texture with a framebuffer over it.
 pub struct Target {
     pub tex: glow::Texture,

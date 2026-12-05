@@ -32,6 +32,8 @@ const HEIGHT: f64 = 720.0;
 pub enum Part {
     Gl { surface: Surface<WindowSurface>, egui: egui_glow::EguiGlow },
     Vk(Box<crate::vk::VkWindow>),
+    /// Under the software renderer: its own buffer, blitted, and egui painted on the CPU, over a plain background.
+    Soft(Box<crate::softgfx::WindowPart>),
 }
 
 pub struct SettingsWindow {
@@ -55,11 +57,11 @@ pub struct Backdrop {
 
 /// Its window's attributes: hidden until it is drawn into, centred on the monitor holding `near`, the point on the
 /// screen where they were asked for.
-fn attributes(event_loop: &ActiveEventLoop, title: &str, near: Option<(i32, i32)>) -> winit::window::WindowAttributes {
+fn attributes(event_loop: &ActiveEventLoop, title: &str, near: Option<(i32, i32)>, transparent: bool) -> winit::window::WindowAttributes {
     let mut attributes = Window::default_attributes()
         .with_title(title)
         .with_inner_size(LogicalSize::new(WIDTH, HEIGHT))
-        .with_transparent(true)
+        .with_transparent(transparent)
         .with_window_icon(crate::logo::window_icon(32))
         .with_visible(false);
     // Centred on the monitor where they were asked for (the primary one otherwise), its top kept on the screen.
@@ -93,7 +95,7 @@ impl SettingsWindow {
         title: &str,
         near: Option<(i32, i32)>,
     ) -> Result<Self, String> {
-        let attributes = attributes(event_loop, title, near);
+        let attributes = attributes(event_loop, title, near, true);
         let window = glutin_winit::finalize_window(event_loop, attributes, config).map_err(|e| e.to_string())?;
         let surface_attributes = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
         let surface =
@@ -110,11 +112,20 @@ impl SettingsWindow {
 
     /// Opens it on the scene's Vulkan device.
     pub fn open_vk(event_loop: &ActiveEventLoop, vk: &crate::vk::VkGfx, title: &str, near: Option<(i32, i32)>) -> Result<Self, String> {
-        let window = event_loop.create_window(attributes(event_loop, title, near)).map_err(|e| e.to_string())?;
+        let window = event_loop.create_window(attributes(event_loop, title, near, true)).map_err(|e| e.to_string())?;
         let part = vk.open_window(event_loop, &window)?;
         window.set_visible(true);
         window.focus_window();
         Ok(SettingsWindow { part: Part::Vk(Box::new(part)), window, backdrop: None })
+    }
+
+    /// Opens it under the software renderer: opaque, since a blitted buffer carries no alpha for the compositor.
+    pub fn open_soft(event_loop: &ActiveEventLoop, title: &str, near: Option<(i32, i32)>) -> Result<Self, String> {
+        let window = event_loop.create_window(attributes(event_loop, title, near, false)).map_err(|e| e.to_string())?;
+        let part = crate::softgfx::WindowPart::new(event_loop, &window)?;
+        window.set_visible(true);
+        window.focus_window();
+        Ok(SettingsWindow { part: Part::Soft(Box::new(part)), window, backdrop: None })
     }
 
     pub fn id(&self) -> WindowId {
@@ -134,6 +145,7 @@ impl SettingsWindow {
             }
             // Its surface follows the window's size as it is drawn.
             Part::Vk(part) => part.egui.on_window_event(&self.window, event).consumed,
+            Part::Soft(part) => part.egui.on_window_event(&self.window, event).consumed,
         }
     }
 
@@ -142,6 +154,7 @@ impl SettingsWindow {
         match &self.part {
             Part::Gl { .. } => true,
             Part::Vk(part) => part.transparent,
+            Part::Soft(_) => false,
         }
     }
 
@@ -156,7 +169,9 @@ impl SettingsWindow {
     }
 
     /// Draws the panel `ui` lays out into it and shows it, then makes the scene's surface current again. `background`
-    /// draws first, given the window's size in pixels.
+    /// draws first, given the window's size in pixels; `mark` is called with false once the panel is laid out, before its
+    /// drawing is recorded, and with true once it is, before the swap: the perf overlay's GPU pass runs between them
+    /// (the layout keeps the GPU idle, and the swap's wait is the compositor's, neither the window's drawing).
     pub fn draw(
         &mut self,
         gl: &glow::Context,
@@ -164,6 +179,7 @@ impl SettingsWindow {
         main: &Surface<WindowSurface>,
         background: impl FnOnce(&glow::Context, i32, i32),
         ui: impl FnMut(&mut egui::Ui),
+        mut mark: impl FnMut(bool),
     ) {
         let Part::Gl { surface, egui } = &mut self.part else { return };
         let size = self.window.inner_size();
@@ -184,11 +200,13 @@ impl SettingsWindow {
             gl.clear(glow::COLOR_BUFFER_BIT);
         }
         egui.run(&self.window, ui);
+        mark(false);
         background(gl, size.width as i32, size.height as i32);
         unsafe {
             gl.viewport(0, 0, size.width as i32, size.height as i32);
         }
         egui.paint(&self.window);
+        mark(true);
         let _ = surface.swap_buffers(context);
         let _ = context.make_current(main);
     }

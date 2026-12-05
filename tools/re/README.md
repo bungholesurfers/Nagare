@@ -1,6 +1,6 @@
 # Reverse-engineering tools
 
-Python 3, standard library only, except `ppu_prx.py`, which needs capstone. They read
+Python 3, standard library only, except `ppu_prx.py`, which needs capstone, and the savestate readers on a Python older than 3.14, which need zstandard (a virtual environment under `re-work/` keeps both out of the system's Python: `python -m venv re-work/venv`, then its `pip install capstone zstandard`). They read
 firmware files from **your own** PS3 firmware (for example an RPCS3 install) and write
 everything they extract into `re-work/` at the repository root, which is gitignored.
 Extracted firmware assets must never be committed.
@@ -19,6 +19,9 @@ Extracted firmware assets must never be committed.
 | `savestate.py` | Reads a savestate's memory by the PS3's own addresses, through the bitmaps RPCS3 writes it with, and finds where a PRX's code and data were loaded, so that a module's globals and the objects they point to can be followed. |
 | `nids.py` | Computes PS3 function NIDs from names and names a module's imports. |
 | `month-fits.py` | Fits the backdrop's 24 month textures with cubics and writes `ps3xmbwave/background-months.js`, the fitted data the page draws the backdrop from. |
+| `rco.py` | Reads the UI resource containers (`dev_flash/vsh/resource/*.rco`): header and tables, the tree of pages, objects and animations with each field decoded (an object's places in the layout tables of `vsh/etc` among them), the text of each language, and the images and sounds, which `extract` writes under `re-work/`. `check` tests every assumption of the reader against the files. |
+| `xmbml.py` | Reads the XMB's menu descriptions (`dev_flash/vsh/resource/explore/xmb/*.xml`), which are XML but for the bare `&` of their URLs: the views with their entries and properties, which view leads to which, and the vocabulary of classes, properties and `src` schemes. `check` tests the reader's assumptions against the files. |
+| `pine.py` | Reads a running RPCS3's memory through its IPC server, which speaks PINE (TCP on 127.0.0.1, port 28012 unless set otherwise): `info`, `read`, `dump` into a file, and `order`, which tells how a wide read is ordered against its bytes. Reads only. `selftest` holds it to the protocol with a server of its own; not yet tried against RPCS3 itself. |
 
 ## Typical workflow
 

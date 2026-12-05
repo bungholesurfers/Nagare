@@ -14,12 +14,16 @@
 #![allow(clippy::approx_constant, clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 pub use nagare_scene::{
-    antialias, audio, auto_exposure, backdrop, blur, cpu, disco, gl_util, input, intro, maru, months, particles,
-    particles_sim, perf, postprocess, scene, settings, sharpen, sim, spline, state, steamboat, vk, warning, wave,
+    antialias, audio, auto_exposure, backdrop, blur, cpu, disco, fourth_wall, gl_util, hdr, input, intro, lantern, maru, metering, months, particles,
+    particles_sim, perf, postprocess, scene, settings, sharpen, sim, spline, state, steamboat, sunglint, vk, warning, wave, wavelight,
     write_png,
 };
 mod autostart;
+mod boot_sound;
 mod config;
+mod display;
+mod extra;
+mod firmware;
 mod media;
 mod logo;
 mod machine;
@@ -28,10 +32,12 @@ mod panel;
 #[cfg(windows)]
 mod presence;
 mod settings_window;
+mod softgfx;
 mod shield;
 mod signing;
 mod single;
 mod state_publish;
+mod ui_sound;
 mod update;
 mod version;
 #[cfg(windows)]
@@ -89,6 +95,8 @@ nagare [--wallpaper | --window] [--no-ui | --ui] [--fps N] [--perf-overlay N] [-
   --no-ui            start the window with the settings panel hidden; H shows it
   --fps N            draw at most N frames a second (the console draws 60); otherwise as the display refreshes
   --perf-overlay N   show the perf overlay: 1 the frame time and rate, 2 each stage's cost, 3 with a graph
+  --metering-overlay show the metering overlay: auto exposure's zones, histogram, readout and history
+  --pretend-monitor  open the pretended monitor's window at start: the scene as another monitor shows it
   --renderer API     draw with Vulkan (the default; on macOS, Metal), OpenGL or software this run, over the Resources tab's
   --ae               start with auto exposure on (and keep it on: it is saved like the panel's AE button)
   --settings         start with the settings open (their own window, behind the icons)
@@ -98,6 +106,7 @@ nagare [--wallpaper | --window] [--no-ui | --ui] [--fps N] [--perf-overlay N] [-
   --no-save          read the config but never write it
   --no-watchdog      start no watchdog (nagare-watchdog.exe, which starts the app again should it crash)
   --config FILE      use FILE as the config for this run, in place of the usual one
+  --firmware DIR     read the firmware in DIR (an RPCS3 folder or a dev_flash) where it lies, with --test too
   --first-start      play the first start's intro this run: the benchmark, the epilepsy warning and the card (with
                      --test too; it saves the benchmark's result unless --no-save)
   --update-fetch URL fetch URL as Software Update fetches its files (HTTPS to GitHub alone, each redirect checked),
@@ -123,7 +132,8 @@ Testing and profiling:
                      clock reaches SEC; compared CPU-vs-GPU by `cargo xtask wavediff`
   --exit-after SEC   exits once the scene's clock reaches SEC seconds
   --report FILE      on exit, writes each stage's CPU time and each pass's GPU time (mean, median, 95th and 99th
-                     percentile, worst) as JSON, and prints a summary
+                     percentile, worst), and each pass's GPU work a frame as the pipeline statistics count it, as
+                     JSON, and prints a summary
   --warmup SEC       the seconds left out of the report at the start (default 1)
 
 Keys: H toggles the panel, the arrows send D-pad steps, dragging shakes the virtual Sixaxis.
@@ -137,6 +147,9 @@ struct Options {
     ui: bool,
     max_fps: Option<f64>,
     perf_overlay: u8,
+    metering_overlay: bool,
+    /// Open the pretended monitor's window at start (extra.rs).
+    pretend_monitor: bool,
     ae: bool,
     renderer: Option<Api>,
     /// The arguments as typed, for the window's title, the panel and the overlay.
@@ -166,6 +179,12 @@ struct Options {
     raw_args: Vec<String>,
     /// Play the first start's intro, whatever was seen before.
     first_start: bool,
+    /// Windows started the app at sign-in (the `Run` value's flag), or the watchdog or an update started it again:
+    /// what the boot sound goes by (boot_sound.rs).
+    startup: bool,
+    restarted: bool,
+    /// --firmware: read the firmware there, in place, whatever the config says - with --test too.
+    firmware: Option<std::path::PathBuf>,
 }
 
 /// A repeatable run's clock: the date it starts at, and the seconds each frame moves it on.
@@ -343,12 +362,17 @@ fn retry_every() -> f64 {
 /// What the benchmark's result says: at the first start, what it reached and the cap that chose; after it (`short`),
 /// only what changed - the renderer got back, if it was, and the frame cap: `old` before, Auto's `cap` now, unless the
 /// cap was chosen by hand (`auto` false).
-fn describe_benchmark(fps: f64, cap: f64, short: bool, old: Option<f64>, auto: bool, recovered: Option<&str>) -> String {
+/// `software`, under the software renderer, is what was decided for it (`software_decisions`), said after the cap.
+fn describe_benchmark(fps: f64, cap: f64, short: bool, old: Option<f64>, auto: bool, recovered: Option<&str>, software: Option<&str>) -> String {
     if !short {
-        return format!("Reached {fps:.0} FPS, uncapped.\nNagare will draw at up to {cap:.0} FPS.\n\nYou can change this later in Settings.");
+        let more = software.map(|s| format!("\n{s}")).unwrap_or_default();
+        return format!("Reached {fps:.0} FPS, uncapped.\nNagare will draw at up to {cap:.0} FPS.{more}\n\nYou can change this later in Settings.");
     }
     let mut lines = vec![format!("Reached {fps:.0} FPS, uncapped.")];
     lines.extend(recovered.map(str::to_string));
+    if let Some(s) = software {
+        lines.push(s.to_string());
+    }
     lines.push(match (auto, old) {
         (true, Some(o)) if (o - cap).abs() < 0.5 => format!("Frame rate cap unchanged: {cap:.0} FPS."),
         (true, Some(o)) => format!("Frame rate cap: {cap:.0} FPS, was {o:.0}."),
@@ -359,8 +383,44 @@ fn describe_benchmark(fps: f64, cap: f64, short: bool, old: Option<f64>, auto: b
     lines.join("\n")
 }
 
+/// What the software renderer (Nagare's own, on the CPU) does not draw, and the value each is held at while it draws:
+/// the panel marks them, their values kept for the other renderers.
+pub const SOFTWARE_UNDRAWN: &[(&str, f64)] = &[
+    // HDR's surface and its preview, and the pretended display, are Vulkan's.
+    ("hdrOutput", 0.0),
+    ("fourthWallHdrPreview", 0.0),
+    ("fourthWallDisplayWidth", 0.0),
+    ("fourthWallDisplayHeight", 0.0),
+    // maru-chan is drawn plainly: no supersampled tile, motion blur, scene light or reflection.
+    ("maruSupersample", 1.0),
+    ("maruMotionBlur", 0.0),
+    ("maruSceneLight", 0.0),
+    ("maruReflection", 0.0),
+    // The disco ball at one sample a pixel.
+    ("discoBallSupersample", 1.0),
+    // The passes over the finished frame, and supersampling: the frame is stretched straight into the window.
+    ("antiAlias", 0.0),
+    ("sharpen", 0.0),
+    ("supersample", 1.0),
+    // The panel's blur, and the settings window's materials, which need a surface with alpha: both over a plain
+    // background instead.
+    ("blurEnabled", 0.0),
+    ("windowBackdrop", 0.0),
+    // The other monitors' scenes, and the GPU's own wave and particles.
+    ("monitors", 0.0),
+    ("gpuWave", 0.0),
+    ("gpuParticles", 0.0),
+    ("tripleBuffering", 0.0),
+    ("tripleBufferingMusicOff", 0.0),
+];
+
+/// How long the software renderer's CPU share is measured over before its cap moves (`govern_software`).
+const SOFT_WINDOW_SEC: f64 = 2.0;
+
 /// The render scale the software renderer draws at most, under softwareLite.
 const SOFTWARE_SCALE: f64 = 0.5;
+/// The settings window's background under the software renderer, which has no blur or material behind it: 0RGB.
+const SOFT_WINDOW_BACKGROUND: u32 = 0x00_1c_1c_22;
 
 /// The scene's size against the window's, renderScale held to its range.
 fn render_scale(n: &NativeSettings) -> f64 {
@@ -386,11 +446,10 @@ const GEAR_SEC: f64 = 5.0;
 // The logo shows in it, at the size it is drawn at on a display of up to three times the usual density.
 const GEAR_LOGO: u32 = 128;
 // Poking: the longest gap between two clicks that still counts them together, how long the hint stays after the
-// last, how many pokes before it shows, and how long the camera's bounce takes, forward and back.
+// last, and how many pokes before it shows.
 const POKE_GAP: f64 = 0.8;
 const POKE_HINT_SEC: f64 = 1.5;
 const POKE_HINT_FROM: u32 = 3;
-const POKE_BOUNCE_SEC: f64 = 0.3;
 
 /// Clicks on the scene counted towards opening the settings: how many in a row, when the last was, and where, in the
 /// scene window's pixels, for the hint; where the run's first was, which the rest must land near; and how far the last
@@ -599,7 +658,7 @@ struct Want {
 enum Api {
     OpenGl,
     Vulkan,
-    /// The system's software rasteriser, through wgpu: WARP on Windows.
+    /// Nagare's own renderer, on the CPU, with no graphics device (softgfx.rs).
     Software,
 }
 
@@ -673,12 +732,15 @@ struct GlBack {
     upscale: antialias::Upscale,
     maru: maru::MaruGl,
     disco: disco::DiscoGl,
+    sun: sunglint::SunGl,
 }
 
 /// What draws into the scene's window.
 enum Back {
     Gl(Box<GlBack>),
     Vk(Box<vk::VkGfx>),
+    /// The software renderer: Nagare's own, on the CPU, with no graphics device (softgfx.rs).
+    Soft(Box<softgfx::SoftBack>),
 }
 
 /// The window and everything that draws into it, made once the event loop runs. The renderer goes before the window.
@@ -714,9 +776,17 @@ struct FrameAt {
     width: i32,
     height: i32,
     scale: f64,
+    /// The frame's HDR look, if any (hdr.rs): a real HDR surface, or a preview of one.
+    hdr: Option<hdr::Hdr>,
 }
 
 struct App {
+    /// The display the scene window is on, as Windows reports it (display.rs): read as each renderer is made.
+    display: Option<display::Display>,
+    /// Whether HDR output was asked for when last looked at, so that a change makes the window again; None until then.
+    hdr_wanted: Option<bool>,
+    /// The metering overlay (metering.rs): its switch, its last snapshot of AE's stages and its history.
+    metering: metering::Metering,
     options: Options,
     gfx: Option<Gfx>,
     /// The wave, the renderer's fade and the particles, which outlive the renderer; made beside the window.
@@ -742,6 +812,18 @@ struct App {
     max_fps: Option<f64>,
     fps_source: &'static str,
     saved_fps: Option<f64>,
+    /// The software renderer's caps (`govern_software`): the one in force, its CPU share's, the window being measured
+    /// (when, the process's CPU seconds, the frames), the share last measured, and why, for the panel.
+    soft_cap: Option<f64>,
+    soft_share_cap: Option<f64>,
+    soft_sample: Option<(Instant, f64, u64)>,
+    soft_share: Option<f64>,
+    soft_warm: bool,
+    soft_why: String,
+    /// Whether the settings show over a scene the software renderer holds below softwareSettingsFps: the frames then
+    /// come at that rate and the scene is drawn at its own (`soft_scene_due`), the clock gathered since it last was.
+    soft_panel: bool,
+    soft_scene_dt: f64,
     pacing: Pacing,
     /// The frame wait's spin a frame, eased, for the overlay.
     spin_ms: f64,
@@ -755,6 +837,8 @@ struct App {
     wall_last: Option<Instant>,
     time: f64,
     fps: f64,
+    /// The frame rate as the grain's shutter reads it: smoothed over grainShutterSmooth (shutter_rate).
+    shutter_fps: f64,
     steps: (u64, u64),
     ui_visible: bool,
     cursor: (f64, f64),
@@ -768,6 +852,9 @@ struct App {
     /// The settings window, how many have been opened, and a request to open one (near a point on the screen) or close
     /// it, which waits for the event loop.
     settings_window: Option<SettingsWindow>,
+    /// The other monitors' windows and the pretended one (extra.rs), and whether the pretended one is wanted.
+    extras: Vec<extra::Extra>,
+    pretend: bool,
     /// Whether drawing is paused because no one can see the scene (the session locked, or its display off).
     #[cfg_attr(not(windows), allow(dead_code))]
     paused: bool,
@@ -794,6 +881,12 @@ struct App {
     warning_look: Option<warning::Look>,
     warning_seen: bool,
     restart_start: bool,
+    /// The boot sound readied, until its cue: the XMB's start begun with nothing over it (boot_sound.rs).
+    boot_sound: Option<boot_sound::Cue>,
+    /// The user's own firmware (firmware.rs), which the renderers draw from while its settings ask.
+    firmware: firmware::Firmware,
+    /// What the interface's sounds last saw: the settings showing, the firmware's notice and the update's.
+    sounded: (bool, u8, u8),
     /// The first start's intro (the benchmark, the card), made at the first frame; whether the card is to play at
     /// this start, and whether it has ever played (kept in the config).
     intro: Option<intro::Intro>,
@@ -867,8 +960,18 @@ struct App {
     /// Maru-chan, the boat in the scene, and what the music's listening gives it.
     maru_chan: maru::Maru,
     maru_heard: maru::Heard,
+    /// The lanterns adrift on the wave (lantern.rs), drawn in maru-chan's pass.
+    lanterns: lantern::Lanterns,
     /// The disco ball, which heavy bass brings down.
     disco: disco::Disco,
+    /// The sun's glint on the wave this frame, if any (sunglint.rs); the sun eased as the backdrop is, for it; its
+    /// star glints on the wave; and what lights the wave through its own shading this frame (wavelight.rs).
+    sun_glint: Option<sunglint::SunGlint>,
+    sun_ease: sunglint::SunEase,
+    stars: sunglint::Stars,
+    /// The clouds before the sun this frame (sunClouds): a clear sky with the sun down.
+    clouds: sunglint::Clouds,
+    wave_light: wavelight::WaveLight,
     music_on: bool,
     /// Publishes Nagare's live state to a memory-mapped file so other programs can read what it is showing and doing
     /// (aegis-nagare for lock-screen continuity, a shell mod for taskbar reactions). None under --test or when off.
@@ -973,6 +1076,19 @@ impl App {
             saved.as_ref().and_then(|v| v["native"]["changed"]["startTransition"].as_f64())
         });
         let start_fade = start_fade.unwrap_or(native_settings.start_transition).round() == 1.0;
+        // The boot sound (boot_sound.rs), by the same reading: the file is read and readied on a thread of its own,
+        // which the first frame need not wait for, and played as the background is first seen (`frame`'s cue).
+        let early = |key: &str, default: f64| {
+            let set = options.sets.iter().rev().find(|(k, _)| k == key).map(|(_, v)| *v);
+            set.or_else(|| saved.as_ref().and_then(|v| v["native"]["changed"][key].as_f64())).unwrap_or(default)
+        };
+        let boot_sound = boot_sound::wanted(early("bootSound", native_settings.boot_sound), options.startup, options.restarted, options.test.is_some())
+            .then(|| boot_sound::prepare(early("bootSoundVolume", native_settings.boot_sound_volume)));
+        let firmware = firmware::Firmware::new(saved.as_ref().map(|v| &v["firmware"]), options.test.is_some(), options.firmware.clone());
+        // An entry for Start with Windows written before the start told the app so is given the flag.
+        if options.test.is_none() {
+            autostart::refresh();
+        }
         if !start_fade {
             scene.sequence = "coldboot";
         }
@@ -1025,6 +1141,7 @@ impl App {
         // On in a new config.
         let maru = saved.as_ref().and_then(|v| v["maruTime"].as_bool()).unwrap_or(true);
         config_saved["maruTime"] = maru.into();
+        config_saved["firmware"] = firmware.to_json();
         // The live-state channel: publish Nagare's state to a memory-mapped file for other programs to read. On in a
         // new config; never under --test (no file writes, determinism). The file sits beside config.json.
         let state_channel = saved.as_ref().and_then(|v| v["stateChannel"].as_bool()).unwrap_or(true);
@@ -1094,9 +1211,14 @@ impl App {
         let seed = options.test.as_ref().map(|_| 1);
         let sim = Later::spawn("simulations' start", move || Sim::new(seed));
         let start_fade_ms = start_fade.then_some((particle_settings.background_fade_ms, false));
+        let metering_on = options.metering_overlay;
+        let pretend = options.pretend_monitor;
         App {
             options,
             gfx: None,
+            display: None,
+            hdr_wanted: None,
+            metering: metering::Metering::new(metering_on),
             sim,
             scene,
             particle_settings,
@@ -1115,6 +1237,14 @@ impl App {
             max_fps,
             fps_source,
             saved_fps,
+            soft_cap: None,
+            soft_share_cap: None,
+            soft_sample: None,
+            soft_share: None,
+            soft_warm: false,
+            soft_why: String::new(),
+            soft_panel: false,
+            soft_scene_dt: 0.0,
             pacing: Pacing::Vsync { hz: None },
             spin_ms: 0.0,
             start,
@@ -1124,6 +1254,7 @@ impl App {
             wall_last: None,
             time: 0.0,
             fps: 0.0,
+            shutter_fps: 0.0,
             steps: (0, 0),
             ui_visible,
             cursor: (0.0, 0.0),
@@ -1133,6 +1264,8 @@ impl App {
             #[cfg(windows)]
             left_taken: false,
             settings_window: None,
+            extras: Vec::new(),
+            pretend,
             paused: false,
             settings_count: 0,
             settings_request: None,
@@ -1150,6 +1283,9 @@ impl App {
             warning_look: None,
             warning_seen: warning_seen || warning_mode != 0,
             restart_start: false,
+            boot_sound,
+            firmware,
+            sounded: (false, 0, 0),
             intro: None,
             intro_card,
             intro_seen: intro_seen || intro_card,
@@ -1190,7 +1326,13 @@ impl App {
             blacken: false,
             maru_chan: maru::Maru::default(),
             maru_heard: maru::Heard::default(),
+            lanterns: lantern::Lanterns::default(),
             disco: disco::Disco::default(),
+            sun_glint: None,
+            sun_ease: sunglint::SunEase::default(),
+            stars: sunglint::Stars::default(),
+            clouds: sunglint::Clouds::default(),
+            wave_light: wavelight::WaveLight::default(),
             music_on: false,
             state_pub,
             published: state::State::default(),
@@ -1528,13 +1670,17 @@ impl App {
             self.choose_pacing();
         }
         self.watch_renderer(now);
-        let Some(intro) = &mut self.intro else { return };
+        if self.intro.is_none() {
+            return;
+        }
         let machine_cap = |fps: f64| machine::Machine { fps: Some(fps), ..Default::default() }.cap();
         let software = self.gfx.as_ref().is_some_and(|g| g.kind == Api::Software);
         let (old, auto, recovered) = (self.max_fps, self.fps_auto && self.options.max_fps.is_none(), self.recovered.clone());
+        let decisions = software.then(|| self.software_decisions());
+        let Some(intro) = &mut self.intro else { return };
         let step = intro.update(now, |fps, short| {
             let cap = if software { machine_cap(fps).min(machine::CAP_LOW) } else { machine_cap(fps) };
-            describe_benchmark(fps, cap, short, old, auto, recovered.as_deref())
+            describe_benchmark(fps, cap, short, old, auto, recovered.as_deref(), decisions.as_deref())
         });
         self.warning.held = intro.holds_warning();
         // Maru-chan's voyage was the benchmark's: once its screen is black again, off the screen, the next as the
@@ -1574,7 +1720,7 @@ impl App {
         let Some(gfx) = &self.gfx else { return true };
         let wave_ok = match &gfx.back {
             Back::Vk(v) => self.native_settings.gpu_wave == 0.0 || gfx.kind != Api::Vulkan || v.wave_error().is_none(),
-            Back::Gl(_) => true,
+            Back::Gl(_) | Back::Soft(_) => true,
         };
         gfx.kind == self.api_setting && wave_ok
     }
@@ -1633,8 +1779,9 @@ impl App {
         }
     }
 
-    /// The settings this frame draws with: under the software renderer, unless softwareLite is off, the heavier
-    /// features held off - their settings untouched - and their names kept for the panel's marks.
+    /// The settings this frame draws with: under the software renderer, what it does not draw (`SOFTWARE_UNDRAWN`) and,
+    /// unless softwareLite is off, the heavier features held off - their settings untouched - and their names kept for
+    /// the panel's marks.
     fn hold_for_software(&mut self, software: bool) {
         self.drawn.clone_from(&self.native_settings);
         self.held.clear();
@@ -1646,31 +1793,51 @@ impl App {
             let cross = if short { BENCH_MARU_SEC / 2.0 } else { BENCH_MARU_SEC };
             (d.maru_chan, d.maru_music_only, d.maru_cross_sec, d.maru_at) = (1.0, 0.0, cross, -1.0);
         }
-        if !software || self.native_settings.software_lite == 0.0 {
+        if !software {
+            return;
+        }
+        // Marked whatever their values, since the renderer has nothing to draw them with.
+        for &(key, held) in SOFTWARE_UNDRAWN {
+            if let Some(value) = crate::settings::Params::get_mut(&mut self.drawn, key) {
+                *value = held;
+                self.held.push(key);
+            }
+        }
+        if self.native_settings.software_lite == 0.0 {
             return;
         }
         let d = &mut self.drawn;
-        let holds: [(&'static str, &mut f64, f64); 13] = [
-            ("supersample", &mut d.supersample, 1.0),
-            ("maruSupersample", &mut d.maru_supersample, 1.0),
-            ("discoBallSupersample", &mut d.disco_ball_supersample, 1.0),
-            ("maruMotionBlur", &mut d.maru_motion_blur, 0.0),
-            ("maruSceneLight", &mut d.maru_scene_light, 0.0),
-            ("motionBlur", &mut d.motion_blur, 0.0),
-            ("discoBeams", &mut d.disco_beams, 0.0),
-            ("discoFloor", &mut d.disco_floor, 0.0),
-            ("sharpen", &mut d.sharpen, 0.0),
-            ("antiAlias", &mut d.anti_alias, 0.0),
-            ("blurEnabled", &mut d.blur_enabled, 0.0),
-            ("renderScale", &mut d.render_scale, SOFTWARE_SCALE),
-            // The software rasteriser's compute is the CPU's anyway, and slower than the CPU's own build of it.
-            ("gpuWave", &mut d.gpu_wave, 0.0),
+        // Each held at its value, or - a cap - only brought down to it.
+        let steam = self.native_settings.software_lite_steam.max(0.0);
+        let holds: [(&'static str, &mut f64, f64, bool); 12] = [
+            ("motionBlur", &mut d.motion_blur, 0.0, false),
+            ("discoBeams", &mut d.disco_beams, 0.0, false),
+            ("discoFloor", &mut d.disco_floor, 0.0, false),
+            // The spots' 1024-square bake and their two 16-tap passes, every frame the ball is out.
+            ("discoSpots", &mut d.disco_spots, 0.0, false),
+            ("renderScale", &mut d.render_scale, SOFTWARE_SCALE, true),
+            // The sun's glare redraws the whole mesh into its source, which a CPU's rasteriser pays for by the triangle,
+            // and the bloom blurs from half the canvas down: the console's glare
+            // instead, out of its 128 x 64 buffer.
+            ("sunGlintGlare", &mut d.sun_glint_glare, 0.0, false),
+            ("glareMode", &mut d.glare_mode, 0.0, false),
+            // The flakes redraw the mesh, finer than a pixel at half scale; the caustics, some twenty sines a pixel.
+            ("sunFlakes", &mut d.sun_flakes, 0.0, false),
+            ("sunCaustics", &mut d.sun_caustics, 0.0, false),
+            // The light in the water's buffer is in lines of the screen, not of the canvas, so renderScale spares it.
+            ("sunShaftDetail", &mut d.sun_shaft_detail, 128.0, true),
+            // maru-chan's smoke, a sprite a puff: fewer, and plain puffs rather than two and a half times as many
+            // swirling wisps.
+            ("maruSteam", &mut d.maru_steam, steam, true),
+            ("maruSmoke", &mut d.maru_smoke, 0.0, false),
         ];
-        for (key, value, held) in holds {
-            let over = if key == "renderScale" { *value > held } else { *value != held };
+        for (key, value, held, cap) in holds {
+            let over = if cap { *value > held } else { *value != held };
             if over {
                 *value = held;
-                self.held.push(key);
+                if !self.held.contains(&key) {
+                    self.held.push(key);
+                }
             }
         }
     }
@@ -1701,9 +1868,205 @@ impl App {
         if self.benchmarking() {
             return None;
         }
-        match (self.max_fps, self.limit) {
+        let cap = match (self.max_fps, self.limit) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        };
+        // While the settings show, the frames come at their rate; the scene keeps to the software cap.
+        let soft = match (self.soft_cap, self.soft_panel) {
+            (Some(c), true) => Some(c.max(self.native_settings.software_settings_fps)),
+            (c, _) => c,
+        };
+        match (cap, soft) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether this frame draws the software renderer's scene, and if so the clock gathered since it last did: every
+    /// frame, but while the settings show over a scene held below their rate (`soft_panel`), only once the scene's own
+    /// period has come round (to within half a frame), the frames between showing its last picture.
+    fn soft_scene_due(&mut self, dt: f64) -> Option<f64> {
+        self.soft_scene_dt += dt;
+        let due = match (self.soft_panel, self.soft_cap) {
+            (true, Some(scene)) => {
+                let frame = 1.0 / self.cap().unwrap_or(60.0).max(1.0);
+                self.soft_scene_dt + 0.5 * frame >= 1.0 / scene.max(0.1)
+            }
+            _ => true,
+        };
+        due.then(|| std::mem::take(&mut self.soft_scene_dt))
+    }
+
+    /// What was decided for the software renderer, for the benchmark to say: why it draws, its caps, and what it leaves
+    /// out.
+    fn software_decisions(&self) -> String {
+        let n = &self.native_settings;
+        let why = if self.api_setting == Api::Software {
+            "Drawing on the CPU with Nagare's software renderer, as Resources asks.".to_string()
+        } else {
+            // "Vulkan could not start (why); OpenGL could not start (why); drawing with ..." as "Vulkan: why; OpenGL: why".
+            let reasons: Vec<String> = self
+                .api_note
+                .split("; ")
+                .filter_map(|r| r.split_once(" could not start (").map(|(api, why)| format!("{api}: {}", why.strip_suffix(')').unwrap_or(why))))
+                .collect();
+            let reasons = if reasons.is_empty() { "neither Vulkan nor OpenGL".to_string() } else { reasons.join("; ") };
+            format!("No GPU renderer could start - {reasons} - so Nagare draws on the CPU, a fallback.")
+        };
+        let hz = self.refresh_hz.filter(|h| *h > 1.0).unwrap_or(60.0);
+        let lowest = n.software_min_fps.max(0.5);
+        let k = (hz / n.software_battery_fps.max(lowest)).ceil().clamp(1.0, (hz / lowest).floor().max(1.0));
+        let battery = self.neighbour.as_ref().is_some_and(|w| w.seen().battery);
+        let rate = hz / k;
+        let rate = if (rate - rate.round()).abs() < 0.05 { format!("{rate:.0}") } else { format!("{rate:.1}") };
+        let battery_line = if battery { format!("On battery now: {rate} FPS at most.") } else { format!("On a battery: {rate} FPS at most.") };
+        format!(
+            "{why}\nLower when needed to keep to {:.0}% of the CPU. {battery_line}\nLeft out: HDR, FXAA, sharpening, the blur, maru-chan's reflection.",
+            n.software_cpu_share
+        )
+    }
+
+    /// The software renderer's own cap, kept in `soft_cap`: on mains, the highest divisor of the refresh rate at which
+    /// the app takes no more than softwareCpuShare of the whole CPU - its own CPU time over the wall's, measured every
+    /// SOFT_WINDOW_SEC, stepping down at once when over and up one divisor at a time when the next would still fit;
+    /// on a battery, the divisor at most softwareBatteryFps. Never under a test or the benchmark, nor below
+    /// softwareMinFps.
+    fn govern_software(&mut self) {
+        let software = self.gfx.as_ref().is_some_and(|g| g.kind == Api::Software) && self.options.test.is_none() && !self.benchmarking();
+        if !software {
+            self.soft_sample = None;
+            self.soft_share = None;
+            self.soft_warm = false;
+            self.soft_panel = false;
+            if self.soft_cap.take().is_some() || self.soft_share_cap.take().is_some() {
+                self.soft_why.clear();
+                self.choose_pacing();
+            }
+            return;
+        }
+        // While the settings show over a scene held below their rate, the frames come at that rate and the scene at its
+        // own. The caps stand as they were meanwhile: the share measured then would be the settings', not the scene's,
+        // so the measuring starts again once they are put away.
+        let panel = self.settings_showing() && self.soft_cap.is_some_and(|c| self.native_settings.software_settings_fps > c);
+        if panel != self.soft_panel {
+            self.soft_panel = panel;
+            self.soft_sample = None;
+            self.soft_scene_dt = 0.0;
+            self.choose_pacing();
+        }
+        if panel {
+            if let Some(c) = self.soft_cap {
+                let shown = self.cap().unwrap_or(c);
+                self.soft_why = format!("software renderer: the scene at {c:.1} fps, the settings at {shown:.0} while they show (softwareSettingsFps)");
+            }
+            return;
+        }
+        let n = &self.native_settings;
+        let hz = self.refresh_hz.filter(|h| *h > 1.0).unwrap_or(60.0);
+        let lowest = n.software_min_fps.max(0.5);
+        // The highest of hz, hz/2, hz/3... at most `fps`, and not under the lowest allowed.
+        let divisor_at_most = |fps: f64| -> f64 {
+            let floor = (hz / lowest).floor().max(1.0);
+            let k = (hz / fps.max(1e-3)).ceil().clamp(1.0, floor);
+            hz / k
+        };
+        let battery = self.neighbour.as_ref().is_some_and(|w| w.seen().battery);
+        let battery_cap = battery.then(|| divisor_at_most(n.software_battery_fps.max(lowest)));
+        let budget = (n.software_cpu_share / 100.0).clamp(0.01, 1.0);
+        let cores = std::thread::available_parallelism().map_or(1, |c| c.get()) as f64;
+        let now = Instant::now();
+        if let Some(cpu) = nagare_scene::perf::process_cpu_seconds() {
+            match self.soft_sample {
+                Some((at, ..)) if now.duration_since(at).as_secs_f64() >= SOFT_WINDOW_SEC && !self.soft_warm => {
+                    // The first window after the renderer starts holds its making and the particles' pre-warm.
+                    self.soft_warm = true;
+                    self.soft_sample = Some((now, cpu, self.frames));
+                }
+                Some((at, before, frames)) if now.duration_since(at).as_secs_f64() >= SOFT_WINDOW_SEC => {
+                    let wall = now.duration_since(at).as_secs_f64();
+                    let share = ((cpu - before) / (wall * cores)).max(0.0);
+                    let fps = (self.frames - frames) as f64 / wall;
+                    self.soft_share = Some(share);
+                    self.soft_sample = Some((now, cpu, self.frames));
+                    // The rate the others allow (the panel's cap, a condition's limit), which this one never goes over.
+                    let others = match (self.max_fps, self.limit) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (a, b) => a.or(b).unwrap_or(hz),
+                    };
+                    let current = self.soft_share_cap.unwrap_or(others).min(others);
+                    let next = if share > budget * 1.05 && fps > 0.0 {
+                        // Over: straight to the divisor the share says, the frames' cost taken as the same.
+                        Some(divisor_at_most((fps * budget / share).min(current * 0.999)))
+                    } else if share < budget * 0.8 && self.soft_share_cap.is_some() {
+                        // Under: up to the divisor the share says would still fit with a margin, at most twice the
+                        // rate a window, and none once the others cap.
+                        let fits = if share > 0.0 { fps * budget * 0.9 / share } else { f64::INFINITY };
+                        let up = divisor_at_most(fits.min(current * 2.0).min(hz));
+                        match (up > current, up >= others) {
+                            (true, true) => None,
+                            (true, false) => Some(up),
+                            (false, _) => self.soft_share_cap,
+                        }
+                    } else {
+                        self.soft_share_cap
+                    };
+                    self.soft_share_cap = next.filter(|r| *r < others);
+                }
+                Some(_) => {}
+                None => self.soft_sample = Some((now, cpu, self.frames)),
+            }
+        }
+        let cap = match (self.soft_share_cap, battery_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let pct = |s: f64| s * 100.0;
+        self.soft_why = match (battery_cap, self.soft_share_cap, self.soft_share) {
+            (Some(b), _, _) if cap == Some(b) => format!("software renderer on a battery: {b:.1} fps at most (softwareBatteryFps)"),
+            (_, Some(c), Some(s)) => format!("software renderer: {c:.1} fps at most, to keep to {:.0}% of the CPU (now {:.0}%, softwareCpuShare)", pct(budget), pct(s)),
+            (_, None, Some(s)) => format!("software renderer: {:.0}% of the CPU, under its {:.0}% (softwareCpuShare)", pct(s), pct(budget)),
+            _ => String::new(),
+        };
+        if cap != self.soft_cap {
+            if let Some(c) = cap {
+                eprintln!("{} ({c:.1} fps)", self.soft_why);
+            }
+            self.soft_cap = cap;
+            // The next window measures the new rate, from now.
+            self.soft_sample = None;
+            self.choose_pacing();
+        }
+    }
+
+    /// The interface's sounds that are no one widget's: the settings opening (the option menu's) and closing (cancel's),
+    /// and, while they show, the system's ok or no as the firmware is read or not, and as an update is found or fails.
+    fn sound_notices(&mut self) {
+        use ui_sound::{play, Ui};
+        let showing = self.settings_showing();
+        let fw = self.firmware.notice();
+        let up = match self.updater.status() {
+            update::Status::Ready { .. } | update::Status::Available { .. } => 2,
+            update::Status::Failed(_) => 3,
+            _ => 0,
+        };
+        let (was_showing, was_fw, was_up) = std::mem::replace(&mut self.sounded, (showing, fw, up));
+        if showing != was_showing {
+            play(if showing { Ui::Open } else { Ui::Close });
+        }
+        if !showing {
+            return;
+        }
+        let notice = |now: u8| match now {
+            2 => play(Ui::Done),
+            3 => play(Ui::Fail),
+            _ => {}
+        };
+        if was_fw == 1 && fw != 1 {
+            notice(fw);
+        }
+        if up != was_up {
+            notice(up);
         }
     }
 
@@ -1944,7 +2307,7 @@ impl App {
     /// Makes the scene's window and its renderer, with the API asked for: Vulkan, or OpenGL - also where Vulkan cannot
     /// be had, which the panel then says.
     fn create_gfx(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Gfx {
-        // The API asked for first, then the others: Vulkan, OpenGL, and the system's software rasteriser last.
+        // The API asked for first, then the others: Vulkan, OpenGL, and Nagare's software renderer last.
         let mut order = vec![self.api];
         for api in [Api::Vulkan, Api::OpenGl, Api::Software] {
             if !order.contains(&api) {
@@ -1976,9 +2339,13 @@ impl App {
             return Err("failed on purpose (NAGARE_FAIL)".into());
         }
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Gfx, String> {
-            if api != Api::OpenGl {
+            if api == Api::Software {
                 let window = event_loop.create_window(self.window_attributes(visible)).map_err(|e| e.to_string())?;
-                return self.build_vk(event_loop, window, api == Api::Software);
+                return self.build_soft(event_loop, window);
+            }
+            if api == Api::Vulkan {
+                let window = event_loop.create_window(self.window_attributes(visible)).map_err(|e| e.to_string())?;
+                return self.build_vk(event_loop, window);
             }
             let template = ConfigTemplateBuilder::new().with_alpha_size(8);
             let (window, config) = DisplayBuilder::new()
@@ -2000,7 +2367,12 @@ impl App {
 
     /// The overlay and the report's timings, and the gear's image in the scene window's egui.
     fn finish_gfx(&mut self, back: Back, kind: Api, window: Window, gl: Option<Arc<glow::Context>>, api: String, renderer: String) -> Gfx {
-        eprintln!("{api}, {renderer}");
+        #[cfg(windows)]
+        {
+            self.display = Self::hwnd(&window).and_then(|h| display::of_window(h as isize));
+        }
+        let shown = self.display.as_ref().map(|d| format!("; display {}", d.describe())).unwrap_or_default();
+        eprintln!("{api}, {renderer}{shown}");
         let mut perf = Perf::new(self.options.perf_overlay, gl);
         if self.options.report.is_some() {
             perf.record(true);
@@ -2008,6 +2380,7 @@ impl App {
         let ctx = match &back {
             Back::Gl(g) => g.egui.egui_ctx.clone(),
             Back::Vk(v) => v.egui.ctx.clone(),
+            Back::Soft(s) => s.egui.ctx.clone(),
         };
         let gear = decode_png(logo::png(GEAR_LOGO)).map(|image| ctx.load_texture("gear", image, egui::TextureOptions::LINEAR));
         let update_logo = decode_png(UPDATE_LOGO).map(|image| ctx.load_texture("update logo", image, egui::TextureOptions::LINEAR));
@@ -2050,18 +2423,19 @@ impl App {
         let sharpen = sharpen::Sharpen::new(&gl);
         let maru = maru::MaruGl::new(&gl);
         let disco = disco::DiscoGl::new(&gl);
+        let sun = sunglint::SunGl::new(&gl);
         let fxaa = antialias::Fxaa::new(&gl);
         let upscale = antialias::Upscale::default();
-        let back = Back::Gl(Box::new(GlBack { config, surface, context, gl: gl.clone(), egui, overlay, spline, particles, blur, sharpen, fxaa, upscale, maru, disco }));
+        let back = Back::Gl(Box::new(GlBack { config, surface, context, gl: gl.clone(), egui, overlay, spline, particles, blur, sharpen, fxaa, upscale, maru, disco, sun }));
         self.finish_gfx(back, Api::OpenGl, window, Some(gl), api, renderer)
     }
 
     /// Everything that draws into the window with Vulkan.
     /// Everything that draws into the window through wgpu: Vulkan, or with `software` the system's software rasteriser.
-    fn build_vk(&mut self, event_loop: &ActiveEventLoop, window: Window, software: bool) -> Result<Gfx, String> {
+    fn build_vk(&mut self, event_loop: &ActiveEventLoop, window: Window) -> Result<Gfx, String> {
         // The device made as the app started, if it was; one that failed is made again here, to say why.
-        let prepared = if software { None } else { self.vk_prepared.take().and_then(|job| job.join().ok()?.ok()) };
-        let mut vk = vk::VkGfx::new(event_loop, &window, software, prepared)?;
+        let prepared = self.vk_prepared.take().and_then(|job| job.join().ok()?.ok());
+        let mut vk = vk::VkGfx::new(event_loop, &window, prepared, self.native_settings.hdr_output != 0.0)?;
         if forced_failure("gpuwave") {
             vk.fail_wave("failed on purpose (NAGARE_FAIL)");
         }
@@ -2069,8 +2443,14 @@ impl App {
         if let Some(e) = vk.wave_error() {
             eprintln!("the wave's program on the GPU: {e}; the CPU builds the wave");
         }
-        let kind = if software { Api::Software } else { Api::Vulkan };
-        Ok(self.finish_gfx(Back::Vk(Box::new(vk)), kind, window, None, api, renderer))
+        Ok(self.finish_gfx(Back::Vk(Box::new(vk)), Api::Vulkan, window, None, api, renderer))
+    }
+
+    /// The software renderer's window: Nagare's own renderer on the CPU, no graphics device (softgfx.rs).
+    fn build_soft(&mut self, event_loop: &ActiveEventLoop, window: Window) -> Result<Gfx, String> {
+        let back = softgfx::SoftBack::new(event_loop, &window)?;
+        let (api, renderer) = softgfx::SoftBack::names();
+        Ok(self.finish_gfx(Back::Soft(Box::new(back)), Api::Software, window, None, api, renderer))
     }
 
     /// Stops drawing and frees what the GPU holds for the scene: a black frame is shown, then the renderer, and with it
@@ -2079,6 +2459,7 @@ impl App {
     /// gives up the buffers it held for it, then hidden.
     fn free_gfx(&mut self, hide: bool) {
         self.close_settings_now();
+        self.close_extras();
         let Some(gfx) = self.gfx.take() else { return };
         let Gfx { back, window, mut perf, .. } = gfx;
         #[cfg(not(windows))]
@@ -2133,6 +2514,10 @@ impl App {
                 drop(v);
                 self.stash = Some(Stash { window, gl: None });
             }
+            Back::Soft(s) => {
+                drop(s);
+                self.stash = Some(Stash { window, gl: None });
+            }
         }
     }
 
@@ -2145,7 +2530,11 @@ impl App {
         }
         let gfx = match gl {
             Some((config, surface)) => self.build_gl(event_loop, window, config, surface),
-            None => match self.build_vk(event_loop, window, self.api == Api::Software) {
+            None if self.api == Api::Software => match self.build_soft(event_loop, window) {
+                Ok(gfx) => gfx,
+                Err(e) => panic!("the software renderer could not start again: {e}"),
+            },
+            None => match self.build_vk(event_loop, window) {
                 Ok(gfx) => gfx,
                 Err(e) => {
                     eprintln!("{}: {e}", self.api.name());
@@ -2167,6 +2556,7 @@ impl App {
     fn remake_gfx(&mut self, event_loop: &ActiveEventLoop) {
         let reopen = self.settings_window.is_some();
         self.close_settings_now();
+        self.close_extras();
         #[cfg(windows)]
         let was_wallpaper = match self.wallpaper.take() {
             Some(w) => {
@@ -2207,6 +2597,7 @@ impl App {
         match &mut gfx.back {
             Back::Gl(g) => g.spline.settle_backdrop(),
             Back::Vk(v) => v.settle_backdrop(),
+            Back::Soft(s) => s.scene.settle_backdrop(),
         }
         #[cfg(windows)]
         if let Some(hwnd) = Self::hwnd(&gfx.window).filter(|_| self.options.test.is_none()) {
@@ -2266,6 +2657,19 @@ impl App {
             self.api_note = format!("{} failed ({e}); drawing with {}", from.name(), self.api.name());
             return;
         }
+        // HDR output on or off: the surface's format changes with it, so the window is made again.
+        let want_hdr = self.native_settings.hdr_output != 0.0;
+        match self.hdr_wanted {
+            None => self.hdr_wanted = Some(want_hdr),
+            Some(had) if had != want_hdr => {
+                self.hdr_wanted = Some(want_hdr);
+                if self.gfx.as_ref().is_some_and(|g| g.kind == Api::Vulkan) {
+                    eprintln!("HDR output {}: making the window again", if want_hdr { "on" } else { "off" });
+                    self.remake_gfx(event_loop);
+                }
+            }
+            _ => {}
+        }
         let wanted = Api::from_setting(self.native_settings.renderer);
         if wanted == self.api_setting {
             return;
@@ -2315,7 +2719,30 @@ impl App {
                 }
             }
             Back::Vk(v) => v.set_vsync(matches!(self.pacing, Pacing::Vsync { .. } | Pacing::Divided { .. })),
+            // A blit waits for nothing: the clock paces it, at the refresh rate where no cap is set.
+            Back::Soft(_) => {
+                if let Pacing::Vsync { hz } = self.pacing {
+                    self.pacing = Pacing::Timer { period: 1.0 / hz.unwrap_or(60.0), next: None };
+                }
+            }
         }
+        // A rate held low enough that the simulations' four steps a frame would slow the scene runs as many as its
+        // period holds, so that the scene keeps the clock's pace - under the software renderer, whose caps go so low.
+        let software = matches!(gfx.back, Back::Soft(_));
+        let steps = match (software, cap) {
+            (true, Some(fps)) if fps > 0.0 => (60.0 / fps).ceil() + 1.0,
+            _ => 0.0,
+        };
+        nagare_scene::sim::set_frame_steps(steps);
+    }
+
+    /// The frame's HDR look (hdr.rs): what the settings ask, given the display's peak and whether the renderer has an
+    /// HDR surface. OpenGL draws into the window's 8 bits, so of the previews only the clipping one is possible there.
+    fn hdr_look(&self, gfx: &Gfx) -> Option<hdr::Hdr> {
+        let output = matches!(&gfx.back, Back::Vk(v) if v.hdr_output);
+        let peak = self.display.as_ref().filter(|d| d.hdr).map(|d| d.max_nits);
+        let look = hdr::look(&self.native_settings, peak, output)?;
+        Some(if matches!(gfx.back, Back::Gl(_)) { hdr::Hdr { out: hdr::Out::Sdr, ..look } } else { look })
     }
 
     #[cfg(windows)]
@@ -2340,7 +2767,7 @@ impl App {
             self.ui_visible = self.options.ui || self.settings_window.is_some();
             self.close_settings = true;
         } else if let Some(hwnd) = Self::hwnd(&gfx.window) {
-            match wallpaper::Wallpaper::attach(hwnd) {
+            match wallpaper::Wallpaper::attach(hwnd, self.drawn.monitors.round() == 1.0) {
                 Ok(w) => {
                     self.wallpaper = Some(w);
                     wallpaper::watch_clicks();
@@ -2383,22 +2810,26 @@ impl App {
     }
 
     /// How far from the run's first poke the others may land, in the window's pixels: the poke shield's radius, so
-    /// that only clicks in one place count, never clicks and drags about the desktop.
-    fn poke_reach(&self) -> f64 {
-        shield::RADIUS * self.gfx.as_ref().map_or(1.0, |g| g.window.scale_factor())
+    /// that only clicks in one place count, never clicks and drags about the desktop. `scale` is the window's scale
+    /// factor, handed in as the poke's size is.
+    fn poke_reach(scale: f64) -> f64 {
+        shield::RADIUS * scale
     }
 
-    /// A click on the scene, at (x, y) in its window's pixels and `screen` on the screen: counted with the ones just
-    /// before it - quick enough, and near the run's first - it bounces the camera, and the pokesToOpen-th opens the
-    /// settings. 0 pokes turns it off.
-    fn poke(&mut self, now: f64, x: f64, y: f64, screen: Option<(i32, i32)>) {
+    /// A click on the scene, at (x, y) in its window's pixels and `screen` on the screen, the window `size` pixels
+    /// across and down at a scale factor of `scale`: counted with the ones just before it - quick enough, and near the
+    /// run's first - it bounces the camera, and the pokesToOpen-th opens the settings. 0 pokes turns it off. The size
+    /// and the scale are handed in because the desktop's clicks are heard inside the frame, while `gfx` is out of its
+    /// slot for the drawing: looked up there, they would not be found.
+    fn poke(&mut self, now: f64, x: f64, y: f64, screen: Option<(i32, i32)>, size: (u32, u32), scale: f64) {
+        self.press_wave(x, y, size);
         let wanted = self.native_settings.pokes_to_open.round().max(0.0) as u32;
         if wanted == 0 || self.settings_open() {
             self.poke.count = 0;
             return;
         }
         let (fx, fy) = self.poke.from;
-        if now - self.poke.last > POKE_GAP || (x - fx).hypot(y - fy) > self.poke_reach() {
+        if now - self.poke.last > POKE_GAP || (x - fx).hypot(y - fy) > Self::poke_reach(scale) {
             self.poke.count = 0;
         }
         let from = if self.poke.count == 0 { (x, y) } else { self.poke.from };
@@ -2412,7 +2843,6 @@ impl App {
             self.poke.count = 0;
             // The clicks still coming must not land on the settings: a shield where the pointer is (shield.rs). In a
             // window the panel shows at once; behind the icons the settings window takes it as it opens.
-            let scale = self.gfx.as_ref().map_or(1.0, |g| g.window.scale_factor());
             if self.is_wallpaper() {
                 self.shield_pending = true;
             } else {
@@ -2424,11 +2854,39 @@ impl App {
         }
     }
 
-    /// The left button up at (x, y), in the window's pixels (None: off the desktop): a press dragged away from the
-    /// run's first poke was a drag, not a poke, and ends the run.
-    fn poke_release(&mut self, at: Option<(f64, f64)>) {
+    /// A poke's press on the wave: by pokePress, a dent under the pointer at (x, y), in the window's pixels, `size`
+    /// across and down, going in over pokePressSec and let go over pokeReleaseSec (`Wave::press`), the surface read to
+    /// the screen under the 4th Wall tab's camera when one is set.
+    fn press_wave(&mut self, x: f64, y: f64, (width, height): (u32, u32)) {
+        let n = &self.native_settings;
+        let depth = n.poke_press.max(0.0);
+        if depth <= 0.0 || width == 0 || height == 0 {
+            return;
+        }
+        let at = [(2.0 * x / width as f64 - 1.0) as f32, (1.0 - 2.0 * y / height as f64) as f32];
+        let aspect = width as f32 / height as f32;
+        let view = fourth_wall::view(n, aspect as f64);
+        let p11 = 1.0 / (wave::CAMERA.fovy as f32 * 0.5).tan();
+        let p00 = p11 / aspect;
+        let project = |v: [f32; 4]| -> Option<[f32; 2]> {
+            match view {
+                None => (v[3] > 1e-4).then(|| [v[0] / v[3], v[1] / v[3]]),
+                Some(c) => {
+                    // Into the console's view, then the other's, and projected by its scales.
+                    let u = c.to_view([v[0] / p00, v[1] / p11, -v[3]]);
+                    let (q00, q11) = c.scales(aspect);
+                    (-u[2] > 1e-4).then(|| [q00 * u[0] / -u[2], q11 * u[1] / -u[2]])
+                }
+            }
+        };
+        self.sim.wave.press(at, depth, n.poke_press_radius, n.poke_press_sec, n.poke_release_sec, &project);
+    }
+
+    /// The left button up at (x, y), in the window's pixels (None: off the desktop), the window's scale factor
+    /// `scale`: a press dragged away from the run's first poke was a drag, not a poke, and ends the run.
+    fn poke_release(&mut self, at: Option<(f64, f64)>, scale: f64) {
         let (fx, fy) = self.poke.from;
-        if self.poke.count > 0 && at.is_none_or(|(x, y)| (x - fx).hypot(y - fy) > self.poke_reach()) {
+        if self.poke.count > 0 && at.is_none_or(|(x, y)| (x - fx).hypot(y - fy) > Self::poke_reach(scale)) {
             self.poke.count = 0;
         }
     }
@@ -2441,13 +2899,16 @@ impl App {
             .then(|| (wanted - self.poke.count, ((POKE_HINT_SEC - since) / 0.4).clamp(0.0, 1.0) as f32))
     }
 
-    /// How far forward the camera is, the last poke's bounce: half a sine, there and back.
+    /// How far forward the camera is, the last poke's bounce (pokeBounceSec): a damped spring's answer to a kick, there
+    /// at once and eased back, swung past by pokeBounceRebound and settled.
     fn poke_dolly(&self, now: f64) -> f64 {
         let t = now - self.poke.last;
-        if self.poke.last == 0.0 || !(0.0..POKE_BOUNCE_SEC).contains(&t) {
+        let n = &self.native_settings;
+        let sec = n.poke_bounce_sec.max(0.05);
+        if self.poke.last == 0.0 || !(0.0..sec).contains(&t) {
             return 0.0;
         }
-        self.poke.bounce * (std::f64::consts::PI * t / POKE_BOUNCE_SEC).sin()
+        self.poke.bounce * bounce_curve(t / sec, n.poke_bounce_rebound)
     }
 
     /// The frame's sub-frames: what the pokes and the music move - the eye's dolly and the wave's brightness - sampled
@@ -2527,6 +2988,7 @@ impl App {
         if self.wallpaper.is_none() {
             return;
         }
+        let size = window.inner_size();
         for click in wallpaper::take_clicks() {
             let at = wallpaper::to_client(hwnd, click.screen).filter(|_| click.over_desktop);
             match (click.right, click.down) {
@@ -2544,7 +3006,7 @@ impl App {
                             if click.on_icon {
                                 self.poke.count = 0;
                             } else if click.over_desktop {
-                                self.poke(now, x, y, Some(click.screen));
+                                self.poke(now, x, y, Some(click.screen), (size.width, size.height), scale);
                             }
                         }
                     }
@@ -2560,7 +3022,7 @@ impl App {
                         }
                     }
                 }
-                (false, false) => self.poke_release(at),
+                (false, false) => self.poke_release(at, scale),
             }
         }
         let Some(p) = wallpaper::pointer(hwnd) else { return };
@@ -2617,12 +3079,13 @@ impl App {
         renderer: &str,
         clock: NaiveDateTime,
         shows: NaiveDateTime,
-        ae_state: (Option<f64>, f64),
+        ae_state: crate::auto_exposure::Reading,
+        look: Option<metering::Look>,
         root: Option<&mut egui::Ui>,
     ) -> panel::Actions {
         let standalone = root.is_some();
         let is_wallpaper = self.is_wallpaper();
-        let pacing = self.pacing.describe();
+        let pacing = if self.soft_why.is_empty() { self.pacing.describe() } else { format!("{}; {}", self.pacing.describe(), self.soft_why) };
         let benchmark = match self.machine.fps {
             Some(fps) => format!("the benchmark measured {fps:.0} fps, uncapped{}", if self.machine.renderer.is_empty() { String::new() } else { format!(", with {}", self.machine.renderer) }),
             None => "the benchmark has not run yet".to_string(),
@@ -2654,10 +3117,19 @@ impl App {
             fps_source: self.fps_source,
             pacing: &pacing,
             ae_state,
+            display: self.display.as_ref().map_or_else(|| "display: not reported".to_string(), |d| format!("display: {}", d.describe())),
+            vulkan: !api.starts_with("OpenGL"),
+            software: api.starts_with("Software"),
+            metering: &mut self.metering.on,
+            pretend_open: self.extras.iter().any(|x| x.monitor.is_none()),
+            other_monitors: self.extras.iter().filter(|x| x.monitor.is_some()).count(),
+            ae_look: look,
+            ae_snapshot: self.metering.snapshot.as_ref(),
             args: &self.options.args,
             config_path: &config::display_path(),
             config_status: &self.config_status,
             media: &self.media_text,
+            firmware: &self.firmware,
             audio: &self.audio_text,
             is_wallpaper,
             standalone,
@@ -2773,10 +3245,19 @@ impl App {
         self.wall_last = Some(begun);
         if wall_dt > 0.0 {
             self.fps += (1.0 / wall_dt - self.fps) * (1.0 - (-wall_dt / 0.5).exp());
+            let smooth = self.drawn.grain_shutter_smooth.max(0.0);
+            let weight = if smooth > 0.0 { 1.0 - (-wall_dt / smooth).exp() } else { 1.0 };
+            self.shutter_fps += (1.0 / wall_dt - self.shutter_fps) * weight;
         }
         self.frame_now = now;
+        self.firmware.poll();
+        let n = &self.native_settings;
+        nagare_scene::firmware::set_active(self.firmware.active(n.firmware_months != 0.0, n.firmware_iridescent != 0.0, n.firmware_fonts != 0.0));
+        ui_sound::set(self.firmware.sounds(), n);
+        self.sound_notices();
         self.run_intro(now);
         self.follow_auto_cap();
+        self.govern_software();
         let fps_before = self.max_fps;
         let mut gfx = self.gfx.take().unwrap();
         self.hold_for_software(gfx.kind == Api::Software);
@@ -2785,6 +3266,12 @@ impl App {
         let size = gfx.window.inner_size();
         let (width, height) = (size.width as i32, size.height as i32);
         let scale = gfx.window.scale_factor();
+        let hdr = self.hdr_look(&gfx);
+        // A pretended display (fourth_wall.rs, the 4th Wall tab): the scene drawn at its size, fitted into the window
+        // after. Vulkan's canvas can be any size; OpenGL draws into the window itself.
+        let pretend = (self.native_settings.fourth_wall_display_width.round() as i32, self.native_settings.fourth_wall_display_height.round() as i32);
+        let pretended = matches!(gfx.back, Back::Vk(_)) && pretend.0 >= 64 && pretend.1 >= 64;
+        let (width, height) = if pretended { pretend } else { (width, height) };
         if let Back::Vk(vk) = &mut gfx.back {
             // Triple buffering - a frame queued ahead, which rides out a hitch shorter than a frame - while the frame
             // rate is high enough that the frame it adds to the latency is short; off below TRIPLE_OFF.
@@ -2800,7 +3287,7 @@ impl App {
             };
             vk.set_frame_latency(self.frame_latency);
             vk.supersample = antialias::supersample(&self.drawn) * render_scale(&self.drawn) as f32;
-            vk.begin_frame(&mut gfx.perf, size.width, size.height);
+            vk.begin_frame(&mut gfx.perf, size.width, size.height, (width as u32, height as u32), hdr.is_some());
         }
         gfx.perf.begin_frame(wall_dt);
 
@@ -2864,6 +3351,20 @@ impl App {
             self.scene.sequence = "none";
             self.restart_start = true;
         }
+        // The boot sound's cue, as the background is first seen: the XMB's start under way - not about to begin again -
+        // with neither the intro (the benchmark, the card) nor the warning's black over it. A warning after the start
+        // comes later, over the scene.
+        if self.boot_sound.is_some()
+            && !restart
+            && !self.restart_start
+            && !self.intro_showing()
+            && !self.warning.held
+            && self.warning_look.is_none_or(|l| l.cover <= 0.0)
+        {
+            if let Some(cue) = self.boot_sound.take() {
+                cue.go();
+            }
+        }
         let auto_music = self.auto_music(now);
         self.themes.music_clock =
             if self.native_settings.music_colour_choice != 0.0 { self.native_settings.music_colour_mix } else { 0.0 };
@@ -2918,7 +3419,8 @@ impl App {
         };
         let gamma = scene::scene_gamma(&self.scene);
         let season = self.season_pass.month(&self.native_settings, now, date).filter(|_| !bench);
-        let moment = self.themes.backdrop_moment(&self.scene, now, date, season);
+        let after_start = (self.native_settings.start_sun_sec, nagare_scene::backdrop::Ease::from_setting(self.native_settings.start_sun_curve));
+        let moment = self.themes.backdrop_moment(&self.scene, now, date, season, after_start);
         (self.scene.theme_color, self.scene.theme_brightness) = (color, brightness);
         self.season_text = self.season_status(now);
         self.season_month = self.season_pass.status(&self.native_settings, now).filter(|_| self.themes.season_held(&self.scene).is_none()).map(|s| s.month);
@@ -2931,8 +3433,12 @@ impl App {
         wave::set_subframes(&subframes);
         gfx.perf.lap(Stage::Listen);
 
-        let f = FrameAt { now, dt, date, fade, gamma, moment, width, height, scale };
-        let actions = if matches!(gfx.back, Back::Gl(_)) { self.frame_gl(&mut gfx, &f) } else { self.frame_vk(&mut gfx, &f) };
+        let f = FrameAt { now, dt, date, fade, gamma, moment, width, height, scale, hdr };
+        let actions = match gfx.back {
+            Back::Gl(_) => self.frame_gl(&mut gfx, &f),
+            Back::Vk(_) => self.frame_vk(&mut gfx, &f),
+            Back::Soft(_) => self.frame_soft(&mut gfx, &f),
+        };
 
         // Publish this frame's state for other programs to read (never under --test; no-op when off).
         if self.state_pub.is_some() {
@@ -3023,8 +3529,26 @@ impl App {
         if actions.maru_now {
             self.maru_chan.sail_now(now);
         }
+        if actions.lanterns_now {
+            self.lanterns.float_now(now, &self.native_settings);
+        }
+        if actions.pretend_monitor {
+            self.pretend = !self.pretend;
+        }
         if actions.warning_now {
             self.warning.show_now(now, &self.native_settings);
+        }
+        if actions.firmware_choose {
+            self.firmware.pick();
+        }
+        if actions.firmware_find {
+            self.firmware.find();
+        }
+        if actions.firmware_forget {
+            self.firmware.forget();
+        }
+        if actions.boot_sound_now {
+            boot_sound::play_now(self.native_settings.boot_sound_volume);
         }
         if actions.disco_now {
             self.disco.drop_now();
@@ -3189,7 +3713,7 @@ impl App {
         perf_level: &mut u8,
         gfx_info: (&str, &str, Option<&egui::TextureHandle>, Option<&egui::TextureHandle>),
         f: &FrameAt,
-        ae_state: (Option<f64>, f64),
+        ae_state: crate::auto_exposure::Reading,
     ) -> panel::Actions {
         let (api, renderer, tex, update_logo) = gfx_info;
         let mut actions = panel::Actions::default();
@@ -3200,7 +3724,7 @@ impl App {
             warning::paint(ctx, &look, &self.native_settings);
         }
         if self.ui_visible {
-            actions = self.panel_ui(ctx, perf_level, api, renderer, f.date, f.moment.date, ae_state, None);
+            actions = self.panel_ui(ctx, perf_level, api, renderer, f.date, f.moment.date, ae_state, Some(self.ae_look(f)), None);
         }
         let now = f.now;
         if let Some((left, alpha)) = self.poke_hint(now) {
@@ -3296,6 +3820,53 @@ impl App {
     /// aeStartDelaySec, so that the start shows the scene at its own brightness, then its speed building up over
     /// aeBuildUpSec - its times divided by how far the build-up has come - to the panel's. The panel's settings
     /// themselves are untouched.
+    /// The metering overlay's knobs this frame (metering.rs), while it is on: auto exposure's as the frame ran
+    /// them, the HDR look, and the start's phase if AE is not yet at full speed.
+    fn metering_look(&self, f: &FrameAt) -> Option<metering::Look> {
+        self.metering.on.then(|| self.ae_look(f))
+    }
+
+    /// Auto exposure's knobs as it runs them this frame (metering.rs's Look): the overlay's, and the panel's for the
+    /// feedback under the knobs.
+    fn ae_look(&self, f: &FrameAt) -> metering::Look {
+        let n = &self.drawn;
+        let hdr = f.hdr.as_ref();
+        let range = hdr.map_or(1.0, |h| h.range());
+        let (base, meter) = auto_exposure::targets(n, None);
+        let (target, _) = auto_exposure::targets(n, hdr);
+        let (mean_low, mean_high) = auto_exposure::mean_band(n);
+        let (delay, build) = (n.ae_start_delay.max(0.0), n.ae_build_up.max(0.0));
+        let phase = if n.ae_enabled == 0.0 || self.bench_shown {
+            None
+        } else if f.now < delay {
+            Some(format!("off at the start: {:.0} s to go", delay - f.now))
+        } else if f.now < delay + build {
+            Some(format!("building up: at {:.0}% of its speed", ((f.now - delay) / build.max(1e-6) * 100.0).clamp(2.0, 100.0)))
+        } else {
+            None
+        };
+        metering::Look {
+            enabled: n.ae_enabled != 0.0,
+            target,
+            base_target: base,
+            pull_above: n.ae_pull_above as f32 * range,
+            quantile: n.ae_percentile.clamp(0.0, 1.0) as f32,
+            max_push: n.ae_max_push.max(0.0) as f32,
+            max_pull: n.ae_max_pull.max(0.0) as f32,
+            long_range: n.ae_long_range as f32,
+            range,
+            nits: hdr.map(|h| (h.white_nits, h.peak_nits)),
+            metric: match n.ae_metering.round() as i32 { 0 => "brightest channel", 2 => "perceived brightness", _ => "luminance" },
+            zones_across: n.ae_zones as f32,
+            phase,
+            meter,
+            mean_low,
+            mean_high,
+            centre_weight: n.ae_centre_weight.clamp(0.0, 1.0) as f32,
+            deadband: n.ae_mean_deadband.max(0.0) as f32,
+        }
+    }
+
     fn ae_at_start(&self, now: f64) -> std::borrow::Cow<'_, NativeSettings> {
         let n = &self.drawn;
         let (delay, build) = (n.ae_start_delay.max(0.0), n.ae_build_up.max(0.0));
@@ -3316,9 +3887,17 @@ impl App {
         std::borrow::Cow::Owned(s)
     }
 
-    /// Moves maru-chan on and lays out its frame: nothing while it is not out.
+    /// Moves on what sails and shines on the wave, once the wave is built and before it is drawn: maru-chan and its
+    /// frame's triangles (nothing while it is not out), the lanterns, the sun's glint and its stars, the disco ball -
+    /// and what of them lights the wave through its own shading this frame (`wave_light`).
     fn sail(&mut self, f: &FrameAt) {
         let dolly = wave::subframes().last().map_or(0.0, |s| s.0);
+        let aspect = f.width as f32 / f.height.max(1) as f32;
+        // The sun: where the backdrop's clock puts it, for the disco ball; and eased as the backdrop's picture is,
+        // for the glint.
+        let sun = backdrop_sun(&self.wave_settings, &f.moment.date);
+        let shown = self.sun_ease.update(&f.moment, sun, f.dt);
+        self.sun_glint = sunglint::SunGlint::new(&self.drawn, shown, aspect, self.sim.fade.value as f32);
         let frame = maru::Frame {
             now: f.now,
             dt: f.dt,
@@ -3328,8 +3907,18 @@ impl App {
             width: f.width,
             height: f.height,
             dolly,
+            sun: self.sun_glint.as_ref().and_then(|g| g.on_maru(&self.drawn)),
         };
         self.maru_chan.update(&mut self.sim.wave, &frame);
+        // The lanterns go after the boat and its smoke in its own list, and both renderers draw them with it.
+        self.lanterns.update(&mut self.sim.wave, &frame, &f.moment.date);
+        self.maru_chan.out.extend_from_slice(&self.lanterns.out);
+        // The boat, its smoke and spray and the lanterns read the frame or are lit by it.
+        self.maru_chan.reads_frame = !self.maru_chan.out.is_empty();
+        // The sun's star glints on the wave, drawn under the camera's exposure with the rest of the sun's own light
+        // (`sunglint::Under`), and the clouds before the sun.
+        self.stars.update(&mut self.sim.wave, self.sun_glint.as_ref(), &frame);
+        self.clouds = if self.sun_glint.is_some() { sunglint::Clouds::new(&self.drawn, f.now) } else { sunglint::Clouds::default() };
         let frame = disco::Frame {
             now: f.now,
             dt: f.dt,
@@ -3339,17 +3928,53 @@ impl App {
             width: f.width,
             height: f.height,
             palette: &self.scene.iridescent_palette,
-            sun: backdrop_sun(&self.wave_settings, &f.moment.date),
+            sun,
             spot_light: [self.particle_settings.spot_pos_x as f32, self.particle_settings.spot_pos_y as f32, self.particle_settings.spot_pos_z as f32],
             maru: self.maru_chan.bounds,
         };
         self.disco.update(&frame, &mut self.sim.wave);
+        self.wave_light = wavelight::WaveLight {
+            aspect,
+            sun: self.sun_glint.as_ref().and_then(|g| g.through_wave()),
+            spots: self.disco.spots_through(),
+            wake: self.maru_chan.wake,
+            caustics: self.sun_glint.as_ref().and_then(|g| wavelight::Caustics::new(&self.drawn, g, f.now)),
+            clouds: self.clouds,
+            glass: wavelight::Glass::new(&self.drawn),
+            shafts: self.sun_glint.as_ref().and_then(|g| nagare_scene::shafts::Shafts::new(&self.drawn, g, self.clouds, f.now)),
+        };
     }
 
     /// What the overlay shows besides the timings.
     /// None while the overlay is off: nothing is gathered for it then, and the threads' sampler stops.
-    fn overlay_info(&mut self, width: i32, height: i32, perf: &Perf, ae: Option<(Option<f64>, f64)>) -> Option<perf::Info> {
-        if perf.level == 0 {
+    /// What the overlays keep clear of: in wallpaper mode the window covers the monitor, and the taskbar lies where
+    /// the desktop's work area stops short of it (left, top, right, bottom, in pixels); nothing in a window.
+    #[cfg(windows)]
+    fn work_insets(&self, window: &Window) -> [f32; 4] {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        if !self.is_wallpaper() {
+            return [0.0; 4];
+        }
+        let Some(hwnd) = Self::hwnd(window) else { return [0.0; 4] };
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
+                return [0.0; 4];
+            }
+            let (m, w) = (info.rcMonitor, info.rcWork);
+            [(w.left - m.left).max(0) as f32, (w.top - m.top).max(0) as f32, (m.right - w.right).max(0) as f32, (m.bottom - w.bottom).max(0) as f32]
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn work_insets(&self, _window: &Window) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn overlay_info(&mut self, width: i32, height: i32, perf: &Perf, ae: Option<crate::auto_exposure::Reading>, look: Option<metering::Look>, inset: [f32; 4]) -> Option<perf::Info> {
+        if perf.level == 0 && look.is_none() {
             self.cpu_watch.rest();
             return None;
         }
@@ -3359,6 +3984,9 @@ impl App {
         let (particles, particle_steps) = self.sim.particle_stats();
         let wave_steps = self.sim.wave.steps;
         let info = perf::Info {
+            metering: look,
+            ae_average: self.drawn.ae_meter.round() == 1.0,
+            inset,
             width,
             height,
             pacing: self.pacing.describe(),
@@ -3423,6 +4051,7 @@ impl App {
 
     /// The frame under OpenGL.
     fn frame_gl(&mut self, gfx: &mut Gfx, f: &FrameAt) -> panel::Actions {
+        crate::postprocess::set_frame_rate(self.shutter_rate(f.dt));
         let Back::Gl(g) = &mut gfx.back else { unreachable!() };
         let (width, height, scale, now, dt) = (f.width, f.height, f.scale, f.now, f.dt);
         let gl = &*g.gl.clone();
@@ -3439,6 +4068,16 @@ impl App {
         }
         self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), true);
         gfx.perf.lap(Stage::WaveSim);
+        // What sails and shines on the wave, before it is drawn: some of it lights the wave through its own shading.
+        self.sail(f);
+        gfx.perf.lap(Stage::Maru);
+        // The disco ball's pattern, which the wave may be lit by as it is drawn, and its lit pass is after.
+        let mut gobo = None;
+        if self.disco.ball.is_some() {
+            gfx.perf.gpu_begin(Pass::Disco);
+            gobo = g.disco.bake(gl, &self.disco);
+            gfx.perf.gpu_end();
+        }
         // Below the full render scale, the scene is drawn into the frame's lower left, that much smaller, and stretched
         // over it all before the panel (`antialias::Upscale`).
         let (full_width, full_height) = (width, height);
@@ -3446,34 +4085,44 @@ impl App {
         let (wave, fade_value) = (&self.sim.wave, self.sim.fade.value);
         let perf = &mut gfx.perf;
         let native = self.ae_at_start(f.now);
-        g.spline.draw(gl, wave, fade_value, &self.wave_settings, dt, width, height, &f.moment, f.gamma, &native, &mut |p| {
+        // The sun's own light, drawn under the camera's exposure: onto the composite, before the glare is taken.
+        let under = sunglint::Under::new(self.sun_glint.as_ref(), &self.drawn, &self.stars.out, self.clouds);
+        let view = fourth_wall::view(&self.drawn, width as f64 / height.max(1) as f64);
+        let (mesh, sun_gl) = (g.spline.wave_mesh(), &mut g.sun);
+        let mut draw_under = |screen: &gl_util::Target, expose: &postprocess::Expose, boost: glow::Texture| sun_gl.draw(gl, &under, screen, expose, boost, mesh, view.as_ref());
+        let hook = under.any().then_some(&mut draw_under as postprocess::Under);
+        g.spline.draw(gl, wave, fade_value, &self.wave_settings, dt, width, height, &f.moment, f.gamma, &native, f.hdr.as_ref(), &self.wave_light, gobo.filter(|_| self.wave_light.spots.is_some()), hook, &mut |p| {
             perf.gpu_switch(p)
         });
+        if under.glare.is_none() {
+            g.sun.release_glare(gl);
+        }
         gfx.perf.gpu_end();
         gfx.perf.lap(Stage::WaveDraw);
 
         self.run_particles(&gfx.window, f, None);
         gfx.perf.lap(Stage::ParticleSim);
         gfx.perf.gpu_begin(Pass::Particles);
-        g.particles.draw(gl, &self.sim.particles, &self.scene.iridescent_palette, width, height, f.gamma);
+        let view = fourth_wall::view(&self.drawn, width as f64 / height.max(1) as f64);
+        g.particles.draw(gl, &self.sim.particles, &self.scene.iridescent_palette, width, height, f.gamma, view.as_ref());
         gfx.perf.gpu_end();
         gfx.perf.lap(Stage::ParticleDraw);
-        self.sail(f);
         if self.disco.ball.is_some() {
             gfx.perf.gpu_begin(Pass::Disco);
             // The wave's light buffer, for the spots; the scene is drawn into renderScale's share of it.
             if let Some((wave, scale)) = g.spline.wave_light() {
                 let share = render_scale(&self.drawn) as f32;
-                g.disco.draw(gl, &self.disco, width, height, self.sim.fade.value as f32, (wave, scale, share), g.spline.wave_mesh());
+                g.disco.draw(gl, &self.disco, width, height, self.sim.fade.value as f32, (wave, scale, share), g.spline.wave_mesh(), view.as_ref());
             }
             gfx.perf.gpu_end();
         }
         if !self.maru_chan.out.is_empty() {
             gfx.perf.gpu_begin(Pass::Maru);
             let factor = self.drawn.maru_supersample.round() as i32;
-            g.maru.draw(gl, &self.maru_chan, factor, width, height, self.sim.fade.value as f32);
+            g.maru.draw(gl, &self.maru_chan, factor, width, height, self.sim.fade.value as f32, g.spline.wave_mesh(), view.as_ref());
             gfx.perf.gpu_end();
         }
+        g.spline.draw_wireframe(gl, &self.drawn, width, height);
         gfx.perf.lap(Stage::Maru);
         // The sharpening, then FXAA: last, so that what it smooths is not sharpened back.
         if let Some(look) = sharpen::uniforms(&self.drawn) {
@@ -3501,7 +4150,8 @@ impl App {
         // the scene. Its copies are freed while nothing shows it.
         let blur_on = self.drawn.blur_enabled != 0.0;
         if self.blur_wanted() {
-            gfx.perf.gpu_begin(Pass::Panel);
+            // The settings window's, when it alone shows the scene.
+            gfx.perf.gpu_begin(if self.ui_visible { Pass::Panel } else { Pass::Window });
             g.blur.capture(gl, width, height, self.blur_radius(scale));
             gfx.perf.gpu_end();
         } else if g.blur.have {
@@ -3511,14 +4161,25 @@ impl App {
         // The panel over the scene, and the gear, which fades in its last half second.
         let ae_on = self.native_settings.ae_enabled != 0.0;
         let showing_ae = self.ui_visible || self.settings_window.is_some();
-        let ae_state = if ae_on && showing_ae { g.spline.auto_exposure(gl) } else { (None, 0.0) };
+        if !showing_ae {
+            // A tab left: the overlays it switched on put back (panel.rs).
+            self.panel.not_showing(&mut gfx.perf.level, &mut self.maru_time, &mut self.metering.on);
+        }
+        g.spline.set_metering(self.metering.on || showing_ae);
+        let ae_state = if ae_on && (showing_ae || self.metering.on || !self.extras.is_empty()) { g.spline.auto_exposure(gl) } else { crate::auto_exposure::Reading::default() };
+        if self.metering.on || showing_ae {
+            if let Some(s) = g.spline.take_snapshot() {
+                self.metering.take(now, s);
+            }
+        }
         let mut actions = panel::Actions::default();
         if self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
-            gfx.perf.gpu_begin(Pass::Panel);
             let level = &mut gfx.perf.level;
             g.egui.run(&gfx.window, |ui| {
                 actions = self.scene_ui(ui.ctx(), level, (&gfx.api, &gfx.renderer, gfx.gear.as_ref(), gfx.update_logo.as_ref()), f, ae_state);
             });
+            // Opened after the layout, which keeps the GPU idle and would be timed as its work.
+            gfx.perf.gpu_begin(Pass::Panel);
             // The epilepsy warning's blur over the whole scene, then the panel's under its window, where egui laid it
             // out, before egui paints.
             if self.warning_blur() > 0.0 {
@@ -3548,12 +4209,14 @@ impl App {
             }
         }
         let ae = (ae_on && gfx.perf.detailed()).then(|| g.spline.auto_exposure(gl));
-        let info = self.overlay_info(width, height, &gfx.perf, ae).map(|mut i| {
+        let look = self.metering_look(f);
+        let inset = self.work_insets(&gfx.window);
+        let info = self.overlay_info(width, height, &gfx.perf, ae, look, inset).map(|mut i| {
             i.graphics = gfx.api.clone();
             i
         });
         let size = [width as u32, height as u32];
-        if let Some(mut o) = info.and_then(|info| gfx.perf.overlay(size, scale as f32, &info)) {
+        if let Some(mut o) = info.and_then(|info| gfx.perf.overlay(size, scale as f32, &info, self.metering.on.then_some(&self.metering))) {
             gfx.perf.gpu_begin(Pass::Overlay);
             g.overlay.paint_and_update_textures(size, o.pixels_per_point, &o.primitives, &mut o.textures);
             gfx.perf.gpu_end();
@@ -3578,22 +4241,35 @@ impl App {
                     blur.draw(gl, [0, 0, w, h], source.unwrap_or([0.0; 4]), source.is_some(), &look);
                 }
             };
-            let level = &mut gfx.perf.level;
+            let mut level = gfx.perf.level;
+            let perf = &mut gfx.perf;
             let (api, renderer) = (gfx.api.as_str(), gfx.renderer.as_str());
-            sw.draw(gl, &g.context, &g.surface, background, |ui| {
-                window_actions = self.panel_ui(&ui.ctx().clone(), level, api, renderer, f.date, f.moment.date, ae_state, Some(ui));
-            });
+            sw.draw(
+                gl,
+                &g.context,
+                &g.surface,
+                background,
+                |ui| {
+                    window_actions = self.panel_ui(&ui.ctx().clone(), &mut level, api, renderer, f.date, f.moment.date, ae_state, Some(self.ae_look(f)), Some(ui));
+                },
+                |drawn| if drawn { perf.gpu_end() } else { perf.gpu_begin(Pass::Window) },
+            );
+            gfx.perf.level = level;
+            gfx.perf.lap(Stage::Window);
             self.settings_window = Some(sw);
             if window_actions.hide_ui {
                 self.close_settings = true;
             }
             actions.merge(window_actions);
         }
+        self.draw_extras(gfx, f, ae_state.boost);
+        gfx.perf.lap(Stage::Extras);
         actions
     }
 
     /// The frame under Vulkan: the same steps, recorded into the frame's commands, which `present` submits.
     fn frame_vk(&mut self, gfx: &mut Gfx, f: &FrameAt) -> panel::Actions {
+        crate::postprocess::set_frame_rate(self.shutter_rate(f.dt));
         let Back::Vk(vk) = &mut gfx.back else { unreachable!() };
         let (width, height, scale, now, dt) = (f.width, f.height, f.scale, f.now, f.dt);
         // spline.elf on the GPU, as the Resources tab asks (it is the CPU's under OpenGL).
@@ -3631,7 +4307,18 @@ impl App {
         }
         self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), !gpu_wave);
         gfx.perf.lap(Stage::WaveSim);
-        vk.draw_scene(&self.sim, gpu_wave, &self.wave_settings, dt, &f.moment, f.gamma, &self.ae_at_start(f.now));
+        // What sails and shines on the wave, before it is drawn: some of it lights the wave through its own shading -
+        // the disco ball's pattern among it, baked first.
+        self.sail(f);
+        gfx.perf.lap(Stage::Maru);
+        if self.disco.ball.is_some() {
+            vk.gpu_begin(Pass::Disco);
+            vk.bake_disco(&self.disco);
+            vk.gpu_end();
+        }
+        // The sun's own light, drawn under the camera's exposure: onto the composite, before the glare is taken.
+        let under = sunglint::Under::new(self.sun_glint.as_ref(), &self.drawn, &self.stars.out, self.clouds);
+        vk.draw_scene(&self.sim, gpu_wave, &self.wave_settings, dt, &f.moment, f.gamma, &self.ae_at_start(f.now), f.hdr.as_ref(), &self.wave_light, &under);
         gfx.perf.lap(Stage::WaveDraw);
 
         // The particle update task on the GPU (gpuParticles), or the CPU. Built per frame over vk's backend.
@@ -3639,27 +4326,28 @@ impl App {
         self.run_particles(&gfx.window, f, particle_task.as_mut().map(|t| t as &mut dyn particles_sim::GpuTask));
         gfx.perf.lap(Stage::ParticleSim);
         vk.gpu_begin(Pass::Particles);
-        vk.draw_particles(&self.sim.particles, &self.scene.iridescent_palette, f.gamma, gpu_particles);
+        vk.draw_particles(&self.sim.particles, &self.scene.iridescent_palette, f.gamma, gpu_particles, &self.drawn);
         vk.gpu_end();
         gfx.perf.lap(Stage::ParticleDraw);
-        self.sail(f);
         if self.disco.ball.is_some() {
             vk.gpu_begin(Pass::Disco);
-            vk.draw_disco(&self.disco, self.sim.fade.value as f32);
+            vk.draw_disco(&self.disco, self.sim.fade.value as f32, &self.drawn);
             vk.gpu_end();
         }
         if !self.maru_chan.out.is_empty() {
             vk.gpu_begin(Pass::Maru);
             let factor = self.drawn.maru_supersample.round() as i32;
-            vk.draw_maru(&self.maru_chan, factor, self.sim.fade.value as f32);
+            vk.draw_maru(&self.maru_chan, factor, self.sim.fade.value as f32, &self.drawn);
             vk.gpu_end();
         }
+        vk.draw_wireframe(&self.drawn);
         gfx.perf.lap(Stage::Maru);
         self.after_particles(&mut gfx.perf, now);
 
         let blur_on = self.drawn.blur_enabled != 0.0;
         if self.blur_wanted() {
-            vk.gpu_begin(Pass::Panel);
+            // The settings window's, when it alone shows the scene.
+            vk.gpu_begin(if self.ui_visible { Pass::Panel } else { Pass::Window });
             vk.blur_capture(self.blur_radius(scale));
             vk.gpu_end();
         } else if vk.blur_have() {
@@ -3668,7 +4356,17 @@ impl App {
 
         let ae_on = self.native_settings.ae_enabled != 0.0;
         let showing_ae = self.ui_visible || self.settings_window.is_some();
-        let ae_state = if ae_on && showing_ae { vk.auto_exposure() } else { (None, 0.0) };
+        if !showing_ae {
+            // A tab left: the overlays it switched on put back (panel.rs).
+            self.panel.not_showing(&mut gfx.perf.level, &mut self.maru_time, &mut self.metering.on);
+        }
+        vk.set_metering(self.metering.on || showing_ae);
+        let ae_state = if ae_on && (showing_ae || self.metering.on || !self.extras.is_empty()) { vk.auto_exposure() } else { crate::auto_exposure::Reading::default() };
+        if self.metering.on || showing_ae {
+            if let Some(s) = vk.take_snapshot() {
+                self.metering.take(now, s);
+            }
+        }
         let mut actions = panel::Actions::default();
         let size = [width as u32, height as u32];
         if self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
@@ -3687,23 +4385,27 @@ impl App {
                 vk.blur_draw(place, source, true, &self.blur_look(corner));
                 vk.gpu_end();
             }
-            vk.prepare_ui(size);
+            // The panel and the overlay are drawn over the window, whatever size the scene was drawn at.
+            let window_size = { let s = gfx.window.inner_size(); [s.width, s.height] };
+            vk.prepare_ui(window_size);
             gfx.perf.lap(Stage::Panel);
         }
 
         let shots = self.due_shots(now);
         let ae = (ae_on && gfx.perf.detailed()).then(|| vk.auto_exposure());
-        let info = self.overlay_info(width, height, &gfx.perf, ae).map(|mut i| {
+        let look = self.metering_look(f);
+        let inset = self.work_insets(&gfx.window);
+        let info = self.overlay_info(width, height, &gfx.perf, ae, look, inset).map(|mut i| {
             i.graphics = gfx.api.clone();
             i
         });
-        if let Some(o) = info.and_then(|info| gfx.perf.overlay(size, scale as f32, &info)) {
-            vk.prepare_overlay(size, o);
+        if let Some(o) = info.and_then(|info| gfx.perf.overlay(size, scale as f32, &info, self.metering.on.then_some(&self.metering))) {
+            vk.prepare_overlay({ let s = gfx.window.inner_size(); [s.width, s.height] }, o);
             gfx.perf.lap(Stage::Overlay);
         }
 
         // The shot, if one is due, is taken as the frame is presented, before the overlay is painted.
-        if let Err(e) = vk.present(shots.first().map(|(_, p)| p.as_path()), sharpen::uniforms(&self.drawn), antialias::fxaa(&self.drawn)) {
+        if let Err(e) = vk.present(shots.first().map(|(_, p)| p.as_path()), sharpen::uniforms(&self.drawn), antialias::fxaa(&self.drawn), f.hdr, self.drawn.fourth_wall_display_fit != 0.0) {
             eprintln!("shot: {e}");
         }
         for (i, (at, path)) in shots.iter().enumerate() {
@@ -3737,16 +4439,273 @@ impl App {
             let (api, renderer) = (gfx.api.as_str(), gfx.renderer.as_str());
             if let settings_window::Part::Vk(part) = &mut sw.part {
                 vk.draw_window(part, &sw.window, backdrop != 0, background, |ui| {
-                    window_actions = self.panel_ui(&ui.ctx().clone(), level, api, renderer, f.date, f.moment.date, ae_state, Some(ui));
+                    window_actions = self.panel_ui(&ui.ctx().clone(), level, api, renderer, f.date, f.moment.date, ae_state, Some(self.ae_look(f)), Some(ui));
                 });
             }
+            gfx.perf.lap(Stage::Window);
             self.settings_window = Some(sw);
             if window_actions.hide_ui {
                 self.close_settings = true;
             }
             actions.merge(window_actions);
         }
+        self.draw_extras(gfx, f, ae_state.boost);
+        if let Back::Vk(vk) = &mut gfx.back {
+            vk.frame_done();
+        }
+        gfx.perf.lap(Stage::Extras);
         actions
+    }
+
+    /// The software renderer's frame: Nagare's own renderer draws the scene on the CPU and the panel over it, and the
+    /// frame is blitted to the window (softgfx.rs). What it does not draw is held off (`hold_for_software`).
+    fn frame_soft(&mut self, gfx: &mut Gfx, f: &FrameAt) -> panel::Actions {
+        crate::postprocess::set_frame_rate(self.shutter_rate(f.dt));
+        let Back::Soft(sb) = &mut gfx.back else { unreachable!() };
+        let (width, height, scale, now, dt) = (f.width, f.height, f.scale, f.now, f.dt);
+        if std::mem::take(&mut self.blacken) {
+            sb.scene.blacken_backdrop();
+            sb.scene.reset_ae();
+        }
+        self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), true);
+        gfx.perf.lap(Stage::WaveSim);
+        self.sail(f);
+        gfx.perf.lap(Stage::Maru);
+        // The simulations run every frame, so that they keep the clock's pace; the scene is drawn when it is due
+        // (`soft_scene_due`), and otherwise its last picture shows under the settings.
+        let scene_dt = self.soft_scene_due(dt);
+        if let Some(scene_dt) = scene_dt {
+            sb.scene.bake_disco(&self.disco);
+            let under = sunglint::Under::new(self.sun_glint.as_ref(), &self.drawn, &self.stars.out, self.clouds);
+            // The scene's canvas: the window's size times renderScale.
+            let render_scale = self.drawn.render_scale.clamp(0.25, 1.0);
+            let (cw, ch) = (((width as f64 * render_scale).round() as usize).max(1), ((height as f64 * render_scale).round() as usize).max(1));
+            sb.scene.draw_scene(&self.sim.wave, &self.wave_settings, self.sim.fade.value, scene_dt, &f.moment, f.gamma, &self.ae_at_start(f.now), &self.wave_light, &under, cw, ch);
+        }
+        gfx.perf.lap(Stage::WaveDraw);
+        self.run_particles(&gfx.window, f, None);
+        gfx.perf.lap(Stage::ParticleSim);
+        if scene_dt.is_some() {
+            sb.scene.draw_particles(&self.sim.particles, &self.scene.iridescent_palette, f.gamma, &self.drawn);
+            if self.disco.ball.is_some() {
+                sb.scene.draw_disco(&self.disco, &self.sim.wave, self.sim.fade.value as f32, &self.drawn, [width as f32, height as f32]);
+            }
+        }
+        gfx.perf.lap(Stage::ParticleDraw);
+        if scene_dt.is_some() {
+            sb.scene.draw_maru(&self.maru_chan, self.sim.fade.value as f32);
+            sb.scene.draw_wireframe(&self.sim.wave, &self.drawn);
+        }
+        gfx.perf.lap(Stage::Maru);
+        self.after_particles(&mut gfx.perf, now);
+
+        let ae_on = self.native_settings.ae_enabled != 0.0;
+        let showing_ae = self.ui_visible || self.settings_window.is_some();
+        if !showing_ae {
+            self.panel.not_showing(&mut gfx.perf.level, &mut self.maru_time, &mut self.metering.on);
+        }
+        let ae_state = if ae_on { sb.scene.auto_exposure() } else { crate::auto_exposure::Reading::default() };
+        let mut actions = panel::Actions::default();
+        let size = [width as u32, height as u32];
+        let ui = self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some();
+        if ui {
+            let level = &mut gfx.perf.level;
+            sb.egui.run(&gfx.window, |ui| {
+                actions = self.scene_ui(ui.ctx(), level, (&gfx.api, &gfx.renderer, gfx.gear.as_ref(), gfx.update_logo.as_ref()), f, ae_state);
+            });
+            gfx.perf.lap(Stage::Panel);
+        }
+
+        let shots = self.due_shots(now);
+        let ae = (ae_on && gfx.perf.detailed()).then(|| sb.scene.auto_exposure());
+        let look = self.metering_look(f);
+        let inset = self.work_insets(&gfx.window);
+        let info = self.overlay_info(width, height, &gfx.perf, ae, look, inset).map(|mut i| {
+            i.graphics = gfx.api.clone();
+            i
+        });
+        let overlay = info.and_then(|info| gfx.perf.overlay(size, scale as f32, &info, None));
+        if overlay.is_some() {
+            gfx.perf.lap(Stage::Overlay);
+        }
+        if let Err(e) = sb.present(&gfx.window, scene_dt.is_some(), ui, overlay, shots.first().map(|(_, p)| p.as_path())) {
+            eprintln!("software renderer: {e}");
+        }
+        for (i, (at, path)) in shots.iter().enumerate() {
+            if i > 0 {
+                let _ = std::fs::copy(&shots[0].1, path);
+            }
+            println!("shot at {at} s (frame {}): {}", self.frames - 1, path.display());
+        }
+        for (at, path) in self.due_dumps(now) {
+            match dump_wave_mesh(&self.sim.wave.mesh, &path) {
+                Ok(()) => println!("wave dump at {at} s (frame {}, CPU): {}", self.frames - 1, path.display()),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        gfx.perf.lap(Stage::Present);
+
+        if let Some(mut sw) = self.settings_window.take() {
+            let mut window_actions = panel::Actions::default();
+            let level = &mut gfx.perf.level;
+            let (api, renderer) = (gfx.api.as_str(), gfx.renderer.as_str());
+            if let settings_window::Part::Soft(part) = &mut sw.part {
+                part.draw(&sw.window, SOFT_WINDOW_BACKGROUND, |ui| {
+                    window_actions = self.panel_ui(&ui.ctx().clone(), level, api, renderer, f.date, f.moment.date, ae_state, Some(self.ae_look(f)), Some(ui));
+                });
+            }
+            gfx.perf.lap(Stage::Window);
+            self.settings_window = Some(sw);
+            if window_actions.hide_ui {
+                self.close_settings = true;
+            }
+            actions.merge(window_actions);
+        }
+        gfx.perf.lap(Stage::Extras);
+        actions
+    }
+
+    /// The frame rate the grain's shutter follows (postprocess.rs): the rate observed, smoothed over
+    /// grainShutterSmooth - or, under --test, the test clock's, rounded, so that a frame stays the same to the byte.
+    fn shutter_rate(&self, dt: f64) -> f32 {
+        if self.options.test.is_some() {
+            (1.0 / dt.max(1e-6)).round() as f32
+        } else {
+            self.shutter_fps.max(1.0) as f32
+        }
+    }
+
+    /// Opens and closes the extra windows (extra.rs) as the monitors setting, the wallpaper and the monitors ask: one
+    /// behind each other monitor's icons under The backdrop on the others while the scene is the wallpaper, and the
+    /// pretended one while it is wanted. Covers every monitor, or this one again, as the setting changes.
+    fn extras_requests(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gfx) = &self.gfx else { return };
+        let mode = self.drawn.monitors.round() as u8;
+        #[cfg(windows)]
+        if let Some(w) = &mut self.wallpaper {
+            if w.span() != (mode == 1) {
+                w.cover(mode == 1);
+            }
+        }
+        // The other monitors, by position, while the scene is the wallpaper; the one it is on left out.
+        let mut wanted: Vec<Option<winit::monitor::MonitorHandle>> = Vec::new();
+        if mode == 2 && self.is_wallpaper() {
+            let own = gfx.window.current_monitor().map(|m| m.position());
+            wanted.extend(event_loop.available_monitors().filter(|m| Some(m.position()) != own).map(Some));
+        }
+        if self.pretend {
+            wanted.push(None);
+        }
+        let key = |m: &Option<winit::monitor::MonitorHandle>| m.as_ref().map(|m| (m.position().x, m.position().y));
+        // Those no longer wanted go; those missing open.
+        let keep: Vec<Option<(i32, i32)>> = wanted.iter().map(key).collect();
+        let mut i = 0;
+        while i < self.extras.len() {
+            if keep.contains(&self.extras[i].monitor) {
+                i += 1;
+            } else {
+                let x = self.extras.remove(i);
+                x.close(match &gfx.back {
+                    Back::Vk(v) => Some(v),
+                    Back::Gl(_) | Back::Soft(_) => None,
+                });
+            }
+        }
+        for m in &wanted {
+            if self.extras.iter().any(|x| x.monitor == key(m)) {
+                continue;
+            }
+            let opened = match &gfx.back {
+                Back::Gl(g) => extra::Extra::open_gl(event_loop, &g.config, &g.context, &g.surface, g.gl.clone(), m.as_ref()),
+                Back::Vk(v) => extra::Extra::open_vk(event_loop, v, m.as_ref()),
+                Back::Soft(_) => Err("not under the software renderer".to_string()),
+            };
+            match opened {
+                Ok(x) => {
+                    #[cfg(windows)]
+                    let mut x = x;
+                    #[cfg(windows)]
+                    if x.monitor.is_some() {
+                        match Self::hwnd(&x.window).ok_or_else(|| "no window handle".to_string()).and_then(|h| wallpaper::Wallpaper::attach(h, false)) {
+                            Ok(w) => x.wallpaper = Some(w),
+                            Err(e) => {
+                                eprintln!("another monitor: {e}");
+                                continue;
+                            }
+                        }
+                    }
+                    self.extras.push(x);
+                }
+                Err(e) => {
+                    eprintln!("another monitor: {e}");
+                    if m.is_none() {
+                        self.pretend = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws the extra windows (extra.rs) after the main frame: the scene without its wave, at the exposure auto
+    /// exposure reached here (`boost`, read back), auto exposure itself off in them.
+    fn draw_extras(&mut self, gfx: &mut Gfx, f: &FrameAt, boost: f64) {
+        if self.extras.is_empty() {
+            return;
+        }
+        let mut wave = self.wave_settings.clone();
+        wave.exposure += boost;
+        let mut native = self.ae_at_start(f.now).into_owned();
+        native.ae_enabled = 0.0;
+        let (sim, extras) = (&self.sim, &mut self.extras);
+        match &mut gfx.back {
+            Back::Gl(g) => {
+                let gl = &*g.gl;
+                for x in extras.iter_mut() {
+                    let extra::Part::Gl { surface, spline } = &mut x.part else { continue };
+                    let size = x.window.inner_size();
+                    if size.width == 0 || size.height == 0 || g.context.make_current(surface).is_err() {
+                        continue;
+                    }
+                    unsafe {
+                        gl.disable(glow::SCISSOR_TEST);
+                        gl.disable(glow::CULL_FACE);
+                        gl.disable(glow::FRAMEBUFFER_SRGB);
+                        gl.color_mask(true, true, true, true);
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                        gl.viewport(0, 0, size.width as i32, size.height as i32);
+                    }
+                    spline.draw(gl, &sim.wave, sim.fade.value, &wave, f.dt, size.width as i32, size.height as i32, &f.moment, f.gamma, &native, None, &wavelight::WaveLight::default(), None, None, &mut |_| {});
+                    let _ = surface.swap_buffers(&g.context);
+                    #[cfg(windows)]
+                    if let Some(w) = &mut x.wallpaper {
+                        w.frame_presented();
+                    }
+                }
+                let _ = g.context.make_current(&g.surface);
+            }
+            Back::Vk(v) => {
+                for x in extras.iter_mut() {
+                    let extra::Part::Vk(part) = &mut x.part else { continue };
+                    v.draw_extra(part, &x.window, sim, &wave, f.dt, &f.moment, f.gamma, &native);
+                    #[cfg(windows)]
+                    if let Some(w) = &mut x.wallpaper {
+                        w.frame_presented();
+                    }
+                }
+            }
+            Back::Soft(_) => {}
+        }
+    }
+
+    /// Closes every extra window: the renderer goes, or the app does.
+    fn close_extras(&mut self) {
+        let vk = match self.gfx.as_ref().map(|g| &g.back) {
+            Some(Back::Vk(v)) => Some(&**v),
+            _ => None,
+        };
+        for x in self.extras.drain(..) {
+            x.close(vk);
+        }
     }
 
     /// Opens or closes the settings window as asked, now that the event loop is at hand.
@@ -3767,6 +4726,7 @@ impl App {
             let opened = match &gfx.back {
                 Back::Gl(g) => SettingsWindow::open(event_loop, &g.config, &g.context, &g.surface, g.gl.clone(), &title, near),
                 Back::Vk(v) => SettingsWindow::open_vk(event_loop, v, &title, near),
+                Back::Soft(_) => SettingsWindow::open_soft(event_loop, &title, near),
             };
             match opened {
                 Ok(sw) => {
@@ -3821,7 +4781,7 @@ impl App {
         let Some(sw) = self.settings_window.take() else { return };
         let gl = self.gfx.as_ref().and_then(|g| match &g.back {
             Back::Gl(g) => Some((&g.context, &g.surface)),
-            Back::Vk(_) => None,
+            Back::Vk(_) | Back::Soft(_) => None,
         });
         sw.close(gl);
     }
@@ -3840,6 +4800,7 @@ impl App {
             value[*key] = text.clone().into();
         }
         value["maruTime"] = self.maru_time.into();
+        value["firmware"] = self.firmware.to_json();
         value["epilepsyWarningSeen"] = self.warning_seen.into();
         value["introSeen"] = self.intro_seen.into();
         value["fpsAuto"] = self.fps_auto.into();
@@ -3907,6 +4868,7 @@ impl App {
             w.detach(false);
         }
         self.close_settings_now();
+        self.close_extras();
         if let Some(gfx) = &mut self.gfx {
             gfx.perf.destroy();
             if let Back::Gl(g) = &mut gfx.back {
@@ -3956,7 +4918,9 @@ impl ApplicationHandler for App {
         } else {
             // Looking through the processes and starting one takes a few milliseconds, which the first frame need not
             // wait for.
-            let (shared, args) = (self.watchdog.clone(), self.options.raw_args.clone());
+            // What the watchdog starts the app with again: the arguments as given, but for the flags of this start.
+            let args: Vec<String> = self.options.raw_args.iter().filter(|a| *a != boot_sound::STARTUP && *a != boot_sound::RESTARTED).cloned().collect();
+            let shared = self.watchdog.clone();
             let spawned = std::thread::Builder::new().name("watchdog check".into()).spawn(move || {
                 cpu::lowest_priority();
                 let status = watchdog::ensure(&args);
@@ -4021,11 +4985,29 @@ impl ApplicationHandler for App {
         if let (true, WindowEvent::CursorMoved { position, .. }) = (settings_window, &event) {
             self.settings_cursor = (position.x, position.y);
         }
+        // An extra window's own events (extra.rs): its size, and the pretended one closed by its button.
+        if let Some(i) = self.extras.iter().position(|x| x.id() == id) {
+            let context = match &gfx.back {
+                Back::Gl(g) => Some(&g.context),
+                Back::Vk(_) | Back::Soft(_) => None,
+            };
+            if self.extras[i].on_event(context, &event) {
+                let x = self.extras.remove(i);
+                if x.monitor.is_none() {
+                    self.pretend = false;
+                }
+                x.close(match &gfx.back {
+                    Back::Vk(v) => Some(v),
+                    Back::Gl(_) | Back::Soft(_) => None,
+                });
+            }
+            return;
+        }
         // The settings window's own events: egui's, and closing it.
         if let Some(sw) = self.settings_window.as_mut().filter(|sw| sw.id() == id) {
             let context = match &gfx.back {
                 Back::Gl(g) => Some(&g.context),
-                Back::Vk(_) => None,
+                Back::Vk(_) | Back::Soft(_) => None,
             };
             let consumed = sw.on_event(context, &event);
             match event {
@@ -4042,6 +5024,7 @@ impl ApplicationHandler for App {
         let (consumed, ctx) = match &mut gfx.back {
             Back::Gl(g) => (self.ui_visible && g.egui.on_window_event(&gfx.window, &event).consumed, g.egui.egui_ctx.clone()),
             Back::Vk(v) => (self.ui_visible && v.egui.on_window_event(&gfx.window, &event).consumed, v.egui.ctx.clone()),
+            Back::Soft(s) => (self.ui_visible && s.egui.on_window_event(&gfx.window, &event).consumed, s.egui.ctx.clone()),
         };
         let over_ui = self.ui_visible && (ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer());
         let scale = gfx.window.scale_factor();
@@ -4058,6 +5041,8 @@ impl ApplicationHandler for App {
                     }
                 }
                 Back::Vk(v) => v.resize(size.width, size.height),
+                // Its buffer follows the window's size as it is drawn.
+                Back::Soft(_) => {}
             },
             // A window dragged to another monitor may have another refresh rate.
             WindowEvent::Moved(_) => {
@@ -4075,7 +5060,11 @@ impl ApplicationHandler for App {
                 let size = gfx.window.inner_size();
                 if size.width == 0 || size.height == 0 {
                     std::thread::sleep(Duration::from_millis(50));
-                    self.last = Some(self.start.elapsed().as_secs_f64());
+                    // Minimized, the wall's time is skipped; a test's clock counts frames and simply waits, so that the
+                    // frame after is the same as without the minimizing (the wall's time in `last` would stop it).
+                    if self.options.test.is_none() {
+                        self.last = Some(self.start.elapsed().as_secs_f64());
+                    }
                 } else {
                     self.frame();
                     // The next frame asked for here too, not only from about_to_wait: in Windows' modal loops - a window
@@ -4118,11 +5107,12 @@ impl ApplicationHandler for App {
                 ElementState::Pressed if !over_ui => {
                     self.gear = None;
                     self.input.press(self.cursor.0, self.cursor.1);
-                    self.poke(now, self.cursor.0, self.cursor.1, None);
+                    let size = self.gfx.as_ref().map_or((0, 0), |g| (g.window.inner_size().width, g.window.inner_size().height));
+                    self.poke(now, self.cursor.0, self.cursor.1, None, size, scale);
                 }
                 ElementState::Released => {
                     self.input.release();
-                    self.poke_release(Some(self.cursor));
+                    self.poke_release(Some(self.cursor), scale);
                 }
                 _ => {}
             },
@@ -4231,6 +5221,7 @@ impl ApplicationHandler for App {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut draw = self.give_way(event_loop);
         self.settings_window_requests(event_loop);
+        self.extras_requests(event_loop);
         // No frames while no one can see them: the loop waits for the next message - the unlock, the display coming
         // back - and looks again twice a second. The first frame after takes no time from the pause.
         #[cfg(windows)]
@@ -4267,6 +5258,17 @@ impl ApplicationHandler for App {
     }
 }
 
+/// A poke's bounce at `u` of its time, 1 at its peak: e^(-l u) sin(2 pi u), a spring's damped swing over one cycle,
+/// l making the swing back `rebound` times the push (e^(-l/2)), and closed by 1 - u^6 so that it ends at rest, its
+/// speed and all.
+fn bounce_curve(u: f64, rebound: f64) -> f64 {
+    use std::f64::consts::TAU;
+    let l = -2.0 * rebound.clamp(0.01, 0.9).ln();
+    let f = |u: f64| (-l * u).exp() * (TAU * u).sin() * (1.0 - u.powi(6));
+    let peak = (TAU / l).atan() / TAU;
+    f(u.clamp(0.0, 1.0)) / f(peak)
+}
+
 fn main() {
     watchdog::log_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -4276,6 +5278,8 @@ fn main() {
         ui: true,
         max_fps: None,
         perf_overlay: 0,
+        metering_overlay: false,
+        pretend_monitor: false,
         ae: false,
         renderer: None,
         args: shown,
@@ -4295,6 +5299,9 @@ fn main() {
         watchdog: true,
         raw_args: args.clone(),
         first_start: false,
+        startup: false,
+        restarted: false,
+        firmware: None,
     };
     // What --test sets, unless given outright.
     let (mut ui_given, mut wallpaper_given) = (false, false);
@@ -4400,6 +5407,14 @@ fn main() {
                 options.max_fps = args.next().and_then(|n| n.parse::<f64>().ok()).filter(|n| *n > 0.0).map(|n| n.max(panel::MIN_FPS));
                 options.max_fps.is_some()
             }
+            "--metering-overlay" => {
+                options.metering_overlay = true;
+                true
+            }
+            "--pretend-monitor" => {
+                options.pretend_monitor = true;
+                true
+            }
             "--perf-overlay" => match args.next().and_then(|n| n.parse::<u8>().ok()).filter(|n| *n <= 3) {
                 Some(level) => {
                     options.perf_overlay = level;
@@ -4463,8 +5478,20 @@ fn main() {
                 options.ae = true;
                 true
             }
+            "--firmware" => {
+                options.firmware = args.next().map(std::path::PathBuf::from);
+                options.firmware.is_some()
+            }
             "--first-start" => {
                 options.first_start = true;
+                true
+            }
+            boot_sound::STARTUP => {
+                options.startup = true;
+                true
+            }
+            boot_sound::RESTARTED => {
+                options.restarted = true;
                 true
             }
             "--renderer" => {
@@ -4511,4 +5538,22 @@ fn main() {
     let event_loop = EventLoop::new().expect("event loop");
     let mut app = App::new(options);
     event_loop.run_app(&mut app).expect("event loop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounce_curve;
+
+    /// The poke's bounce starts and ends at rest, peaks at 1 early on, and swings back past rest by about the rebound (the close trims a little off it).
+    #[test]
+    fn bounce_kicks_and_settles() {
+        for rebound in [0.05, 0.15, 0.3] {
+            let samples: Vec<f64> = (0..=1000).map(|i| bounce_curve(i as f64 / 1000.0, rebound)).collect();
+            let (peak_at, peak) = samples.iter().enumerate().fold((0, f64::MIN), |b, (i, v)| if *v > b.1 { (i, *v) } else { b });
+            let low = samples.iter().cloned().fold(f64::MAX, f64::min);
+            assert!(samples[0].abs() < 1e-12 && samples[1000].abs() < 1e-9);
+            assert!((peak - 1.0).abs() < 0.01 && peak_at < 250, "peak {peak} at {peak_at}");
+            assert!((-low - rebound).abs() < 0.04, "swing back {} for {rebound}", -low);
+        }
+    }
 }

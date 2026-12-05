@@ -49,6 +49,17 @@ pub fn iridescent_texels(palette: &[u32]) -> Vec<u8> {
     px
 }
 
+/// The texture the renderers draw with: the firmware's own (firmware.rs), while it is on and the palette is Nagare's
+/// default - a palette of the user's own is always theirs - or the one `iridescent_texels` builds from the palette.
+pub fn iridescent_image(palette: &[u32]) -> Vec<u8> {
+    if palette == crate::settings::IRIDESCENT_PALETTE {
+        if let Some(px) = crate::firmware::active().1.as_ref().and_then(|a| a.iridescent()) {
+            return px.to_vec();
+        }
+    }
+    iridescent_texels(palette)
+}
+
 /// The texture as the screen sees it, for the panel's preview: upside down, so that its top is what a flake facing
 /// up reads, and clear outside the disc the programs read.
 pub fn iridescent_preview(palette: &[u32]) -> Vec<u8> {
@@ -273,6 +284,30 @@ impl Pass {
     }
 }
 
+/// The camera a sub-frame's particles are drawn with: the XMB's, drawn forward by the dolly, or the 4th Wall tab's
+/// (fourth_wall.rs) - its matrices, its eye and its vertical field of view.
+pub struct Camera {
+    pub mvp: [f32; 16],
+    pub model_view: [f32; 16],
+    pub eye: [f32; 3],
+    pub fovy: f32,
+}
+
+impl Camera {
+    pub fn new(aspect: f64, dolly: f64, view: Option<&crate::fourth_wall::View>) -> Self {
+        match view {
+            Some(v) => {
+                let (mvp, model_view, eye) = v.matrices(aspect, dolly);
+                Camera { mvp, model_view, eye, fovy: v.fovy as f32 }
+            }
+            None => {
+                let (mvp, model_view) = mvp(aspect, dolly);
+                Camera { mvp, model_view, eye: crate::wave::view_eye(dolly).map(|v| v as f32), fovy: CAMERA.fovy as f32 }
+            }
+        }
+    }
+}
+
 /// Column-major matrices for the XMB camera: the eye looking down -z, unrotated, moved forward by `dolly`.
 pub fn mvp(aspect: f64, dolly: f64) -> ([f32; 16], [f32; 16]) {
     let f = 1.0 / (CAMERA.fovy / 2.0).tan();
@@ -306,6 +341,7 @@ pub struct ParticlesLayer {
     passes: [Pass; 2],
     iridescent: glow::Texture,
     palette: Vec<u32>, // the palette the texture was last built from
+    firmware: u64,     // and firmware.rs's count of changes
     vao: glow::VertexArray,
     instance_buf: glow::Buffer,
     /// The particles the instances' buffer holds, grown with the pool.
@@ -343,16 +379,18 @@ impl ParticlesLayer {
             gl.vertex_attrib_pointer_f32(2, 4, glow::FLOAT, false, stride, 16);
             gl.vertex_attrib_divisor(2, 1);
             gl.bind_vertex_array(None);
-            ParticlesLayer { passes, iridescent, palette: Vec::new(), vao, instance_buf, capacity }
+            ParticlesLayer { passes, iridescent, palette: Vec::new(), firmware: u64::MAX, vao, instance_buf, capacity }
         }
     }
 
     /// Builds the texture again when the palette is a new one; one it cannot be built from leaves the last.
     fn update_iridescent(&mut self, gl: &Gl, palette: &[u32]) {
-        if palette == self.palette.as_slice() || palette.is_empty() {
+        let firmware = crate::firmware::changes();
+        if (palette == self.palette.as_slice() && firmware == self.firmware) || palette.is_empty() {
             return;
         }
         self.palette = palette.to_vec();
+        self.firmware = firmware;
         let size = IRIDESCENT_SIZE as i32;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.iridescent));
@@ -365,14 +403,14 @@ impl ParticlesLayer {
                 size,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&iridescent_texels(palette))),
+                glow::PixelUnpackData::Slice(Some(&iridescent_image(palette))),
             );
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn set_uniforms(&self, gl: &Gl, pass: &Pass, s: &ParticleSettings, colour: f64, mvp: &[f32; 16], model_view: &[f32; 16], gamma: f64, dolly: f64) {
-        let eye = crate::wave::view_eye(dolly).map(|v| v as f32);
+    fn set_uniforms(&self, gl: &Gl, pass: &Pass, s: &ParticleSettings, colour: f64, camera: &Camera, gamma: f64) {
+        let (mvp, model_view, eye) = (&camera.mvp, &camera.model_view, camera.eye);
         let f = |v: f64| v as f32;
         unsafe {
             gl.uniform_matrix_4_f32_slice(pass.u("uMVP"), false, mvp);
@@ -391,7 +429,7 @@ impl ParticlesLayer {
                 f(s.far_focus),
                 f(s.far_focus + s.far_focus_dist),
             );
-            gl.uniform_3_f32(pass.u("uFocusCurves"), f(s.near_focus_pow), f(s.far_focus_pow), f(CAMERA.fovy));
+            gl.uniform_3_f32(pass.u("uFocusCurves"), f(s.near_focus_pow), f(s.far_focus_pow), camera.fovy);
             gl.uniform_3_f32(pass.u("uParticleSize"), f(s.size_middle), f(s.size_near), f(s.size_far));
             gl.uniform_2_f32(pass.u("uDarkness"), f(s.near_darkness), f(s.far_darkness));
             gl.uniform_4_f32(pass.u("uNearControl"), f(s.size_align), f(s.near_fuzziness), f(s.near_align), 0.0);
@@ -410,7 +448,8 @@ impl ParticlesLayer {
     }
 
     /// Draws `system` over the screen.
-    pub fn draw(&mut self, gl: &Gl, system: &System, palette: &[u32], width: i32, height: i32, gamma: f64) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, gl: &Gl, system: &System, palette: &[u32], width: i32, height: i32, gamma: f64, view: Option<&crate::fourth_wall::View>) {
         let count = system.count;
         if count == 0 || width == 0 || height == 0 {
             return;
@@ -436,10 +475,10 @@ impl ParticlesLayer {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.iridescent));
             gl.bind_vertex_array(Some(self.vao));
             for &(dolly, _) in &subframes {
-                let (mvp, model_view) = mvp(aspect, dolly);
+                let camera = Camera::new(aspect, dolly, view);
                 for pass in &self.passes {
                     gl.use_program(Some(pass.program));
-                    self.set_uniforms(gl, pass, &system.effective, system.color_fade.value * share, &mvp, &model_view, gamma, dolly);
+                    self.set_uniforms(gl, pass, &system.effective, system.color_fade.value * share, &camera, gamma);
                     gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, count as i32);
                 }
             }

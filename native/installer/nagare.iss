@@ -61,7 +61,7 @@ Name: "{autodesktop}\Nagare"; Filename: "{app}\nagare.exe"; Tasks: desktopicon
 [Registry]
 ; The same value the panel's Start with Windows writes; the uninstaller removes it whichever wrote it (see below).
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Nagare"; \
-  ValueData: """{app}\nagare.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+  ValueData: """{app}\nagare.exe"" --startup"; Flags: uninsdeletevalue; Tasks: autostart
 ; The app's name and picture for its notifications, which the app writes as it first shows one (tray.rs).
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Nagare"; Flags: uninsdeletekey dontcreatekey
 
@@ -94,7 +94,7 @@ var
   Code: Integer;
 begin
   if (CurStep = ssPostInstall) and WizardSilent and WasRunning then
-    ExecAsOriginalUser(ExpandConstant('{app}\nagare.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
+    ExecAsOriginalUser(ExpandConstant('{app}\nagare.exe'), '--restarted', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

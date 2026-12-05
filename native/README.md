@@ -30,6 +30,8 @@ cargo run --release -- --renderer opengl     # drawn with OpenGL (Vulkan is the 
 | `--no-ui`          | Start the window with the settings panel hidden.                                           |
 | `--fps N`          | Draw at most N frames a second (6 at the least; by default the benchmark's choice, 60 or 30). Over the config's cap, for this run; the panel's Frame rate still changes it. |
 | `--perf-overlay N` | Show the perf overlay at level N (1 to 3).                                                  |
+| `--metering-overlay` | Show the metering overlay: auto exposure's zones, histogram, readout and history.        |
+| `--pretend-monitor` | Open the pretended monitor's window at start ([4th Wall](#4th-wall)).                     |
 | `--renderer API`   | Draw with `vulkan`, `opengl` or `software` this run, over the Resources tab's renderer, which the config keeps. |
 | `--no-watchdog`    | Start no watchdog (below).                                                                  |
 | `--ae`             | Start with auto exposure on (saved, like the panel's AE button).                            |
@@ -46,11 +48,22 @@ lists everything.
 - **Poking** the scene - clicking it quickly, `pokesToOpen` times (9), no more than 0.8 s apart and all within the poke
   shield's radius (50 points) of the first - opens the settings; a click further off starts the count again, and a
   press dragged out of that radius ends it, so clicking and dragging about the desktop never opens them.
-  Each poke bounces the camera forward and back, half of `pokeBounce` (0.09) at the first and all of it from halfway
+  Each poke bounces the camera forward and back, half of `pokeBounce` (0.1) at the first and all of it from halfway
   on, and from the third on a hint says how many more it takes. Behind the icons, poke the desktop itself - a click
   on an icon is the icon's, and breaks the run (the icons' list view reports the item under the pointer as its hot
   item): the settings open in a window of their own, centred on the screen, while the scene goes on behind. Both are on the Panel tab, under Opening the settings; 0 pokes turns it off.
-  The bounce moves only the drawing - the wave's clip coordinates and the particles' view - never the simulations.
+  The bounce is a spring's answer to a kick - forward at once, eased back, swinging `pokeBounceRebound` (0.5) of
+  the way past and settling - over `pokeBounceSec` (0.45 s). It moves only the drawing - the wave's clip coordinates
+  and the particles' view - never the simulations.
+  Each poke also presses the wave itself under the pointer, by `pokePress` (0.25; 0 none), as a finger presses a
+  sheet: a dent laid over the points the wave is built from - the point of the 19 x 19 lines' nearest the pointer and,
+  falling off, `pokePressRadius` (0.5) points around it - going in, eased, over `pokePressSec` (0.25) and let go over
+  `pokeReleaseSec` (0.75), the same points given back exactly what was taken from them. `pokePress` is in the lines'
+  own units: 0.25 is some 3 % of the screen's height at the wave's middle. The lines' simulation is never touched - the
+  dent goes onto what spline.elf's task receives each frame, so the wave drawn and the particles emitted from it take
+  it while the lines run on as if nothing had happened, and once the press is over the wave is as it would have been.
+  Presses that overlap do not add up: the deepest counts at each point. A test's frames never poke. Under the 4th Wall tab's camera the pointer is taken to the wave
+  through that camera.
   From 30 s into the XMB's start, a small tip at the top of the scene says so ("Tip: poke (click) the background 9
   times to show the settings.", with `pokesToOpen`'s count), whenever the settings, the intro and the epilepsy warning
   are not showing; clicking its × - in a window, or on the desktop behind the icons - or opening the settings by
@@ -193,7 +206,7 @@ buttons (swapped for a left-handed mouse), for its moves and drags, used only wh
 pointer - not another window, the taskbar or a menu - and handed on as the window's own events would be; and the
 clicks as they happen, from the mouse's raw input on a thread of its own, with where the pointer was at that moment.
 So the logo shows where the right button went down, whatever the pointer did before it came up and however low the
-frame rate, and no click is missed.
+frame rate, and no click is missed. More than one monitor is the 4th Wall tab's `monitors` ([4th Wall](#4th-wall)).
 
 The panel itself is not drawn on the wallpaper: every click on it would land on the desktop too (dragging a slider
 would draw a selection box over the icons), the keyboard never reaches it, and the icons would cover it. Instead poking
@@ -250,12 +263,23 @@ a legally distinct spline mesh, then Claude Code's spinner words two a second, t
 is done, or in any later run (the config keeps `titleRandom`), in rounds at random: every gag once, shuffled, then the
 name again before the next round. Whenever the settings appear - the panel shown, or their window opened - the title
 greets with a gag at random for 2 s, then slides up out of its line, on a sharp ease-in (slow to start, then quick),
-as the name slides up into it from below. Above the tabs: the graphics
+as the name slides up into it from below. Just above the tabs, **Departures from the console** (folded) lists
+every way the picture now differs from the console's, each a chip that takes the panel to its setting: Nagare's
+enhancements that act (their switches, and the parts of them that switch on their own), the firmware's textures put
+aside or missing, and the console's own settings changed by hand; with none, it reads *Drawn as the console draws it*.
+Higher up: the graphics
 API and renderer as the driver reports them (and, in amber, why it is not the one asked for, if Vulkan could not
 start); the clock the scene reads (the local time,
 or the override) and the moment the backdrop was last handed, which Theme Settings' Colour, the XMB's start and the
-music hold; **Override the time**, a month, day and time of day the clock is held at; the perf overlay's levels;
-**AE**; the arguments the app was launched with; the config's path; and, on Windows, **Start with Windows**
+music hold; **Override the time**, a month, day and time of day the clock is held at; **Overlays** - the perf
+overlay's levels, with Nagare-maru, and the metering overlay - and **AE**: on or off, the boost it adds, the meter's
+own target knob and **Go to AE settings**, which opens the Post tab at its knobs. The Post tab switches the metering
+overlay on while it is open, and Resources the perf overlay at level 3 with Nagare-maru, the control glowing for a
+moment to say so, and each puts back what was set as the tab is left: the overlay left closes at once, and the
+new one opens **overlayTabDelayMs** (500 ms) later, on the Panel tab. Clicking either overlay's controls while one
+of those tabs shows locks it as chosen, marked **Locked**, so that neither tab switches it on or puts it back until
+it is turned off. Then
+the arguments the app was launched with; the config's path; and, on Windows, **Start with Windows**
 ([Installing](#installing-windows)).
 
 ## Frame pacing
@@ -353,11 +377,13 @@ not flick between two sizes.
    with how long the frame cap's wait spins a frame, and three tables:
    - each stage's time on the main thread (the scene's sets; listening - the music's response and the sub-frames; the
      wave's simulation and draw; the particles' simulation and draw; the panel; the overlay; the swap, mostly waiting
-     for the display; and the frame cap's sleep). The stages that draw only record the GPU's work, which the next
-     table times;
+     for the display; the settings window, drawn after the swap - its egui, its blur and its present, which waits for
+     nothing; the other monitors' windows; and the frame cap's sleep). The stages that draw only record the GPU's
+     work, which the next table times;
    - each pass's GPU time: the spline surface (under Vulkan, when the GPU builds it), the backdrop, the wave (all its
-     sub-frames), the composite, the glare or the bloom, the display, AE, the particles, the panel and its blur, and
-     the overlay - only the passes that ran. Each is measured between marks in the frame's commands, timer queries
+     sub-frames), the composite, the glare or the bloom, the display, AE, the particles, the panel and its blur, the
+     overlay, and the settings window's egui and blur, in commands of its own after the frame's - only the passes that
+     ran. Each is measured between marks in the frame's commands, timer queries
      under OpenGL and timestamps under Vulkan; the GPU starts a pass once the last has written what it reads, so each
      time is that pass's own, give or take an overlap at the edges;
    - each thread's share of a core, read on a thread of its own once a second: the main thread, the driver's
@@ -385,7 +411,8 @@ not flick between two sizes.
    the bass, widest at 45 Hz and under, a third of that at 100 Hz and over (`maru::mouth`, the scene's boat's too). The moon glows with the bass and sways its head a little on the beat, left then right. Not listening - the music theme off - it sleeps at anchor, z's rising from
    its funnel. *maru-time*, in its corner, is what drawing it takes on the CPU (a few hundredths of a millisecond).
 3. A graph of the last 300 frames, between the tables and the rest: each frame's interval, the CPU's work, the GPU's
-   total and the overlay's own CPU.
+   total, the overlay's own CPU and, as a solid band from the foot in a colour not to be missed, the settings window's
+   CPU time while it is open: what of the frame is the window, not the scene.
 
 While the overlay is off nothing of it runs: no stage is timed, no GPU query or timestamp is taken, the readouts and
 the music's snapshot are not gathered, the threads' sampler stops, and the steamboat neither moves nor draws.
@@ -420,7 +447,11 @@ stand in groups by their names' first word (audio, tempo, bass, sub, kick, motio
   the overridden clock's, Season Pass's or Theme Settings' Colour's - the
   backdrop's program, its day and night, and BACKGROUND.mnu's four colours - in place of the music's purple and its
   dark floor, while its motion, placement, exposure and glare stay the music's; `musicColourMix` (formerly `musicClockColourMix`; 0.5 by
-  default, and at most) sets how far.
+  default, the music's purple and dark floor half showing; up to 1, the normal colours alone) sets how far the four
+  colours go. The backdrop's program switches at a half, and its day and
+  night - how it turns the hour into a picture - go with it, whole, as the theme has them: the music's set has none
+  of its own, so mixed as the colours are they stood half way from the Base theme's to Auto's, and the backdrop
+  showed an hour of neither.
 
 ### Motion blur
 
@@ -517,8 +548,13 @@ The Scene tab's `backgroundFadeMs`, the fade when the XMB's background is hidden
 `tonemap` swaps the console's curve, x (1 + x / W²) / (1 + x) per channel, for another: **ACES** (Stephen Hill's fit
 of the RRT and ODT), **AgX** (Troy Sobotka's, in Benjamin Wrensch's minimal fit, with its Golden and Punchy looks),
 **Gran Turismo** (Hajime Uchimura's curve, with its six knobs: max brightness, contrast, linear start and length,
-black tightness, pedestal), **Hable** (Uncharted 2's, with its white point) and **Reinhard** (extended, on luminance,
-so hues hold). The console's light is a display's already - its curve writes it straight to the screen - so each
+black tightness, pedestal), **Hable** (Uncharted 2's, with its white point), **Reinhard** (extended, on luminance,
+so hues hold) and **Gran Turismo 7** (Polyphony's colour volume mapping of 2025, ported from the sample code
+published with their SIGGRAPH talk, MIT: the light goes into ICtCp, the curve - the GT curve with a convergent
+shoulder - runs for its luminance, the chroma is kept and faded out towards the white, and the two are blended; too
+much to run per pixel, and coupling the channels, it is baked into a 48³ table along the light's logarithm that the
+display pass and auto exposure read with one fetch, and baked again when a knob moves: the paper white, the blend,
+the contrast and the toe). The console's light is a display's already - its curve writes it straight to the screen - so each
 takes it as a 2.2 display's into linear light and goes back after. `tmMatchMidGrey` (on) works out a gain that
 brings mid-grey through the curve back to mid-grey, so the mid-tones stay the console's and only the shadows and the
 highlights change; off, most curves come out darker. `tmGain` and `tmSaturation` adjust any of them.
@@ -529,16 +565,78 @@ the curve together, then the highlight desaturation and the dither. Auto exposur
 it. The glare's mask still reads the console's curve, so what glows is what glows on the console. Under Console the
 passes are the console's, unchanged.
 
+## HDR
+
+The console's scene is SDR through and through: its passes write an 8-bit screen, 1.0 the display's white, and the
+monitor decides how bright that is. An HDR display takes light in nits. `hdrOutput` (off) draws to one as Windows
+offers it, an scRGB surface - half floats, linear, sRGB's primaries, 1.0 being 80 nits and anything above allowed -
+when Windows runs the display in HDR and the Vulkan renderer draws (`hdr.rs`, `vk/mod.rs`; the window is made again
+when it changes; nothing on OpenGL). What changes is small and happens at two places. The tone curve is allowed past
+the paper white, `hdrPaperWhite` (200 nits, what Windows calls the SDR content brightness): Gran Turismo 7's runs
+with its peak at the display's (`hdrPeak`, 0 taking what the display reports), as Polyphony's `initializeAsHDR`, so
+the highlights roll off towards the peak instead of clipping at white; the canvas is half floats, and the particles,
+maru-chan and the ball add over it as before, within the white. The other curves and the console's own stay within
+white in SDR; under HDR they are stretched to the display's peak - each runs on the light over the range and its
+result is scaled back by it, so that what clipped at the white rolls off to the peak, the mid-grey match keeping the
+mid-tones at the paper white (`tonemap_grey`). Auto exposure runs over the whole range: its stages hold floats, its
+peak is quantised over the range, and it aims `hdrBrightness` (2) times its target - the highlights at twice the
+paper white by default, the rest of the way to the peak left to the curve's shoulder - and pulls only once they reach
+the display's peak. Then the last pass undoes the display's encoding and scales the paper white to its nits over 80.
+The panel, the overlays and the settings window are drawn into an 8-bit layer and composited through the same scale,
+so they look as they do in SDR (a settings window over a system material stays SDR, as the material is). The panel's
+HDR section and the start-up line say what the display reports: HDR or SDR, its peak, what it holds over the whole
+screen, its black (`display.rs`, DXGI).
+
+## Metering overlay
+
+Auto exposure's logic laid over the frame, as a camera's meter shows its own: the panel's **Metering** switch in its
+Overlays row - on by itself while the Post tab is open - or `--metering-overlay` (`metering.rs`). Apart from the perf overlay in what it shows and
+in its switch, drawn through the same egui context, so both can be on at once. It shows exactly what AE works on,
+read back from its stages ten times a second: the **zones**, AE's cells over the whole frame, each tinted by its
+brightest pixel in a false colour against the target (blue below it, green at it, amber between the target and the
+pull, red where the highlights clip) - the tint in a patch at the cell's centre, so that the picture shows around it -
+the cells that make the quantile outlined, and each cell's value in it, in nits
+under HDR; a **histogram** of what AE metered - the brightest pixel of each 8-pixel block, filled, and each block's
+mean, as a line - over the display's range, with the target, the pull, the peak, the paper white and the display's
+peak marked; a **readout** of the controller - the peak and which quantile of how many zones it is, the target and
+what the long-term stage moved it by, the boost against its limits, and its verdict (off at the start, building up,
+pushing, holding, giving a push back, pulling, at a limit); and a **strip** of the last half minute, the boost and the
+peak over time against the target. Under the Average meter the zones show their means, dimmed towards the edges as the
+centre weight dims them, the histogram shades the band the average is taken over, and the mean stands where the peak
+stood.
+
 ## Auto exposure
 
-**AE** (on by default) raises the exposure while the screen's peak stays below a target, by at most `aeMaxPush` (0.99 by default),
-rising over `aePushTime` (1 s) and falling back over `aePullTime` (2 s); and once the peak reaches `aePullAbove` (0.99, well
-past the target, so that it does not hunt) it lowers it, by at most `aeMaxPull` (0.3), over `aePullTime`. Between the
+**AE** (on by default) has two meters, `aeMeter`, each with its own knobs, the panel showing only the ones in use.
+**Average**, the default, is what the eye adapts to, and what recent games' auto exposure measures: a 64-bin
+histogram of each 8-pixel block's mean luminance, scattered on the GPU, the darkest and brightest shares cut off
+(`aeMeanLow` 60 %, `aeMeanHigh` 95 %: the XMB's frame is mostly black sky, which would otherwise drag the exposure
+up; Unreal cuts 80 to 98 %, Unity 40 to 90 %), the centre weighted as the fovea is (`aeCentreWeight` 0.5), and the
+log-mean of the rest brought to `aeMeanTarget` - the knob to turn for a brighter or a darker picture, 0.7 by
+default: from 0 to 1 in what reaches the screen, as the highlight targets and the overlay's readings are, 0.45 a
+photographer's mid-grey (18 % of the light) and the XMB's night near 0.2 as the console draws it, so that the default
+lifts the night well up, and 0.2 would leave it as it is; past 1, past the white, only HDR can follow - pushed and pulled
+alike at the push's and the pull's pace, and not at all within `aeMeanDeadband` (0.05), so that a drifting cloud of
+particles never breathes the picture. Sparkles barely move it; a few bright zones can steer the Highlights meter,
+which is why Average exists. **Highlights**, the original, is where the brightest sit, described below. Under either
+the panel's AE row holds the meter's target beside the boost, and on the Post tab each knob shows what it governs as
+it runs: under the target the histogram and a bar of the display's scale with the band kept, the deadband, the target
+and the reading, and a verdict, read back while the panel shows whether or not the overlay does; the boost in its
+limits under the push and the pull; the deadband's hold; the long-term shift; the pull. The header's target knob wears
+the same picture along its rail, the band and the two marks. The metering overlay shows each meter's whole picture. Highlights raises the exposure while the screen's peak stays below a target, by at most `aeMaxPush` (0.99 by default),
+rising over `aePushTime` (8 s) and falling back over `aePullTime` (1 s); and once the peak reaches `aePullAbove` (0.99, well
+past the target, so that it does not hunt) it lowers it, by at most `aeMaxPull` (0.3), over `aePullTime`. The two are rate
+constants - each frame closes a share of what is left, so a change is mostly made at the time and settled at about three
+times it - and their asymmetry is the eye's: it takes to brightness within a second or two, and to darkness over tens of
+seconds. That is the eye's short-term adaptation, the pupil and the neural gain; its long-term one, the receptors'
+sensitivity, is a second stage as Gran Turismo 7's auto exposure models it: over `aeLongTermMin` (20 minutes) it
+follows how far the boost has sat in its range, and moves the target by up to `aeLongTermRange` (0.1) - under it
+after a long push, so that the night stays a little dark to the eye, over it after a long pull. Between the
 target and `aePullAbove` a boost holds, and a cut stays until the scene darkens below the target. At the start it
 waits: off for `aeStartDelaySec` (7 s), so that the start shows the scene at its own brightness, then its speed builds
 up over `aeBuildUpSec` (14 s), its times divided by how far the build-up has come, so that it is at full speed 21 s
 after the start; the panel's values are left as they are. It aims towards `aeHighlightTarget` (0.95) or
-`aeLuminanceTarget` (0.9), whichever `aeMetering` measures (luminance, by default). The exposure setting is left as the scene's sets write it;
+`aeLuminanceTarget` (0.9), whichever `aeMetering` measures (perceived brightness, by default). The exposure setting is left as the scene's sets write it;
 the composite draws with the sum. Its knobs and reading are on the Post tab, above the tone curve. How the peak is
 measured:
 
@@ -547,8 +645,16 @@ measured:
   *Before glare* meters the composite, as AE did before; the glare it does not see can carry the highlights past
   the target.
 
-- `aeMetering`: a pixel's brightness is its brightest channel (no channel clips) or its luminance (Rec. 709; the default).
-- `aeZoneSize`: the screen is cut into square cells of 32, 64 or 128 pixels (the default), each taking its brightest pixel.
+- `aeMetering`: a pixel's brightness is its brightest channel (no channel clips), its luminance (Rec. 709),
+  or its *perceived brightness* (the default): how bright it looks, with the Helmholtz-Kohlrausch effect - a saturated colour looks
+  brighter than a grey of the same luminance, red and blue the most, yellow the least - as Hellwig, Stolitzka and
+  Fairchild (2022) fitted it on Hellwig and Fairchild's revised CAM16, metered as the luminance of a grey that looks
+  as bright, so that greys meter as under Luminance and share its target. `aePerceivedHk` (1, as fitted; 0 CAM16's
+  lightness alone) scales the effect, `aePerceivedAdapt` (20 cd/m², a fifth of a 100-nit white) and
+  `aePerceivedSurround` (Average: a room lit to a fifth of the screen's white or more; Dim less, Dark none; set by
+  hand, no light sensor read) are the viewing conditions. About 0.05 to 0.1 ms more a frame at 1080p, only while it
+  is chosen; its longer arithmetic leaves the two renderers' exposures a thousandth or so apart.
+- `aeZonesAcross`: the screen is cut into square cells, 4 to 60 of them across its width (4 by default: 480 pixels at 1080p, and the same share of any screen), each taking its brightest pixel - reduced from the 8-pixel blocks in two steps where a zone holds many of them, so that every size costs the same, about 0.15 ms a frame at 1080p, but 60 across, whose percentile is found over 2000 zones, about half a millisecond more. Average reads the blocks alone, and the zones are reduced under it only while the metering overlay shows them.
 - `aePercentile`: where the peak is read among the cells, 0.97 by default (the brightest 3% may pass the target);
   1 takes the brightest cell, so that no highlight, however small, is pushed past the target.
 
@@ -599,7 +705,15 @@ times 1.6, 2 and 3, so that blue grains most; the sensor resized to the screen (
 ALEXA SXT sample across the screen's width); times the camera's response to the light, each channel's own curve (the
 gizmo's Film_Response), so that there is more grain in the light than in the dark; added to linear light. `grainIso`
 reads the response at the ISO's exposure and brings it back, as the gizmo and the camera do, so that a higher ISO grains
-more; `grainAmount` is the gizmo's Overall Amount. The noises are baked once into a seamless 1024 × 1024 tile (again
+more: in the code, each channel's response curve - how much grain a linear light gets - is read at the light darkened
+by the ISO's stops from the native 800, and the grain brought back up by the same stops, the camera's gain (1280 by
+default, two thirds of a stop up). The frame
+rate feeds the same gain, `grainShutter` (1): a camera at a higher frame rate opens its shutter for less of each
+second and brings the darker exposure back with gain, so it is grainier at 120 fps than at 60, and cleaner at 30 -
+this many stops per halving of the frame time from `grainShutterBase` (60, where `grainAmount` is tuned), the rate
+the one observed, smoothed over `grainShutterSmooth` (half a second: 0 follows every frame, stutters and all; longer
+rides them out and follows a cap more slowly; under `--test` the test clock's, so a run stays the same to the byte).
+`grainAmount` is the gizmo's Overall Amount. The noises are baked once into a seamless 1024 × 1024 tile (again
 when the size changes), each octave's lattice turned by an angle of its own, so that no direction or period lines up
 across octaves or with the screen's pixels (the moiré a lattice shared by every octave beats into); each frame reads the
 tile twice, from places of its own, turned one of eight ways, the sum scaled back by 1/√2, so that the grain is new
@@ -628,7 +742,7 @@ fills again. The simulation's cost grows with it, on one core.
 **maruChan** (on by default; the Maru-time, etc. tab) puts Nagare-maru, the perf overlay's steamboat, into the scene as a
 little 3D boat (`maru.rs`) that now and then sails the wave across the screen, from off its left edge to well off its right
 (six tenths of the screen's half-width past it, so that it and its smoke are gone before it is), at the speed that
-crosses the screen in `maruCrossSec` (30 s); `maruSizePx` (95, up to 420) pixels long wherever it floats. It rides the
+crosses the screen in `maruCrossSec` (30 s); `maruSize` (8.8, up to 40) percent of the screen's height long wherever it floats - the same share of any screen, and under the 4th Wall tab's camera a fixed size in the scene. It rides the
 highest of the wave's lines where it is across the screen, the wave's top edge; `maruRideDepth` (0) lowers it that
 share of the way down to the lowest, 1 its bottom edge, its buoyancy and tilt following the same line. Its first voyage comes `maruFirstMin`
 (0.5) minutes after it is switched on, or after the app starts with it on, then one every `maruEveryMin` (0.5) minutes
@@ -649,7 +763,7 @@ it at once.
 - Of the 2D boat it keeps the face - blinking, squinting at a kick, singing with heavy bass, its mouth the wider the
   lower the bass, as the 2D boat's; the bass moves it up and
   down at subShake's rate. Its smoke is soft sprites, broken by noise, rising, swelling and drifting back, faster and
-  more the louder the bass, and a burst when heavy bass comes in all at once (as the 2D boat's does); `maruSteam` (7, up to 69)
+  more the louder the bass, and a burst when heavy bass comes in all at once (as the 2D boat's does); `maruSteam` (69, its most)
   scales it.
 - `maruFlat` (on) draws it flat, as an icon: square to the screen, every part projected at the boat's own distance, so
   that the perspective places and sizes it but does not distort it. `maruSaturation` (0) is how much colour it has - none,
@@ -684,6 +798,220 @@ it at once.
   same two shaders, after the particles, so that the glass shows them. About 0.3 ms of CPU and a few microseconds of
   GPU a frame while it is out, nothing otherwise; the perf overlay shows it as *Maru-chan*.
 
+**On the water.** **maruRide** says where it rides: *Where it sails* (the default) is one line of the sheet -
+**maruRideLine** (0.32) - at that line's own height and distance where the boat is, kept to closely; a line
+is one curve, so the boat cannot leap between folds of the sheet that lie over one another. *The wave's top* is how it
+was: the highest of the wave's lines where they cross its place across the screen (or **maruRideDepth** of the way
+down), whatever their distance. **maruWeight** (0.1, in the wave's lines' units; 0 none) presses the water down under
+it, over **maruWeightRadius** (0.5) points: a dent in a swell of its own - a small simulation apart from the console's
+lines (`wave.rs`'s `Swell`: a damped wave over the lines' 19 x 19 points, spreading at **maruSwellSpeed** (1.2)
+points a second and dying by **maruSwellDamping** (1.5) a second), laid over the points the wave is built from as the
+pokes' presses are, the lines never knowing of it - which travels with the boat, rings out behind it, and which the
+boat rides in its turn; buoyant, it bears down harder as it lands and lets go as it hops. Still, with nothing on it,
+the swell is not run at all and the wave is the console's to the bit.
+
+**maruWake** (1; 0 none) draws its wake through the wave's own shading (`wavelight.rs`), as brighter water, made up
+as a ship's is: two arms opening behind the stern at a ship's angle, short crests feathering along them, and a
+fainter pair inside them; the transverse waves between the arms, bowed back towards its track; the churned water
+straight behind, broken up and flecked with foam; and a small wave at the bow - fading over **maruWakeLength** (4)
+boat lengths. **maruSpray** (1; 0 none) is its spray: fine beads of water from the bow, and it is
+the boat's motion that throws them. On a calm sea next to none fly; thrown about by the wave, bounced by the bass,
+rocked, it throws the more and the higher the harder it is thrown - tossed ahead of the bow and swept back over it,
+each bead drawn out along its flight and gone as it meets the water again. A low few come from the stern's churn, a
+handful at a kick, a splash from all along the hull as it comes down on the water, and in the thick of it a little
+mist.
+
+**maruReflection** (0.07; 0 none) lays its reflection on the wave's own surface: the wave's mesh is drawn again, and
+the sheet beside the boat - on the side that shows below it on the screen - carries the boat's image, from its tile,
+turned over: its waterline next to the boat, the higher up the boat the further across the sheet, over
+**maruReflectionLength** (1) boat heights. It goes wherever the surface goes, nothing of the boat under its waterline
+is in it, waves bend it (**maruReflectionRipple**, 1) the more the further out - each let go where it would run finer
+than the pixels can show, and the image read over the stretch each pixel covers, so that it stays smooth however
+few pixels deep it lies - and while the sheet is seen edge on there, there is none. **maruReflectionBlur** (0.75)
+mixes a blurred image into the sharp one, as water not quite still shows things - 0 the sharp one alone, 1 the
+blurred one alone - the blurred one the boat's image over a round patch **maruReflectionBlurRadius** (8) percent of
+the boat's length out, 24 taps, the middle ones counting most; with either at 0 the taps are not read. With the
+reflection on, the boat is drawn into its tile even at maruSupersample 1; with it at 0 nothing of it is worked out
+or drawn.
+
+## Lanterns
+
+**lanterns** (Obon's nights by default; the Maru-time, etc. tab) floats toro nagashi on the wave (`lantern.rs`): paper
+lanterns, a candle burning in each, set adrift beyond the screen's right edge and riding the wave's surface out past
+its left, as Obon's lanterns are floated down a river - each a warm paper box on a wooden float, lit by its candle
+alone, flickering, with a soft halo in the air about it and a glint on the water below it, both added over the scene,
+slowly turning as it drifts and bobbing on the wave. *Obon's nights* floats them on 13 to 16 August by the scene's clock - the
+date override's and Season Pass's months count, so Season Pass's August has them - between `lanternsFromHour` (19) and
+`lanternsToHour` (5, past midnight when it is the earlier); *Every night* those hours every day; *Always* day and
+night too; *Off* none. **Float now** sets a fleet adrift whatever the calendar. `lanternCount` (5, up to 24) are afloat
+at once, set adrift one after another `lanternEverySec` (12) seconds apart, give or take, and as one drifts off the
+screen the next is floated; once they are no longer due, the ones afloat finish their drift. Each takes about
+`lanternCrossSec` (90) seconds across the screen, a little faster or slower than the next, is `lanternSize` (2.6) percent
+of the screen's height high, give or take - the same share of any screen, and under the 4th Wall tab's camera a fixed
+size in the scene - and floats `lanternRideDepth` (0.15) of the way down the wave, as `maruRideDepth` reads it;
+`lanternGlow` (1) is how bright the candles burn. Where each floats is read off the wave's lines as maru-chan's place is,
+eased; their triangles go into maru-chan's list after the boat's and its smoke's, and both renderers draw them in its
+pass, so a frame with lanterns costs maru-chan's copy of the frame and a few hundred triangles; the perf overlay counts
+them under *Maru-chan*. A test's date (11 August) is not Obon's, so the regression shots show none.
+
+## Sun glint
+
+**sunGlint** (on by default, quietly; the Wave tab) lights the sun's glint on the wave (`sunglint.rs`): the backdrop's sun, the
+small glow that goes round once a day where the clock puts it - up the left in the morning, over the top at noon, down
+the right in the evening and under the screen at night - is taken as a far light behind the scene through that place,
+as the disco ball takes it, and gives the wave a sheen where its face bisects the way to the sun and the way to the
+eye. With the sun behind the wave that lies along the folds' edges that face it, the crests' sun side, as the sun
+lights a sheer curtain. The face is the surface's own normal, which spline.elf writes beside each vertex in clip
+space, taken into the world (the world is a linear map of clip x, y and w, and clip z is affine in w, so it scales
+axis by axis).
+
+It is drawn two ways, **sunGlintThroughWave** (1) saying how much of each:
+
+- **Through the wave's own shading** (`wavelight.rs`): the sheen is a gain on the light the console's wave program
+  works out, before it is encoded - so it has the wave's own look, its stripes and rim, its fade at its edges, its
+  tint, the tone curve, the glare and the motion blur, and nothing of a second material's, and it shows none of the
+  mesh's edges. The wave's light is one number a pixel, coloured after by the wave's tints, so this share is the
+  wave's colour, not the sun's; and each layer of the wave tops out where the console's encoding does, so a very
+  strong glint flattens rather than burns.
+- **Over the wave**: the wave's mesh is drawn again and the sheen added in the sun's own colour, reddening low
+  (**sunGlintSunset**). It goes round the wave's shading, and shows the mesh's edges.
+
+All that is added in the sun's own colour - that share of the sheen, the star glints, the flakes and the glare below -
+is the scene's light, not the screen's: it is drawn onto the composite as that pass leaves it, under the camera's
+exposure (`postprocess.rs`'s EXPOSED: EXPOSURE and what auto exposure adds, then the console's curve, or under a
+native tonemapper left as exposed light for the display pass), before the glare is taken from it. So a low exposure
+dims it with all else, auto exposure moves it, the bloom spreads it, and an HDR display shows it past the paper
+white. Under a native tonemapper that is exact; under the console's curve it is the curve of the added light alone,
+which is as good where the light stands out from what is behind it. (Nagare-maru's own star is the boat's, and is
+drawn with the boat, after these passes.)
+
+The program that draws the wave with such lights is the console's with a few lines more, made from its text; while
+nothing shines through it - no glint, no spots, no wake, no caustics, no glass - the console's own program draws the wave, untouched, and
+the other is not even compiled.
+
+**sunGlintStrength** (0.5, a quiet sheen; the knob runs to 20) is how bright, **sunGlintSharpness** (16) how narrow the sheen, **sunGlintEdge** (1) how much
+more shows where the sheet is seen edge on. It goes with the sun: **sunGlintHorizon** (0, the screen's bottom edge, in
+the screen's height) is where the sun stands as the glint has just gone, fading in fully **sunGlintDawn** (0.2) above
+it. The sun moves as the backdrop does: each moment the scene hands the backdrop is eased in over the same seconds,
+by the scene's smoothstep, from where the sun stood - so a change of the time slides the glint over as the backdrop
+fades, rather than jumping.
+
+**Star glints**, as a lens makes of the sun on water: **sunGlintStars** (1; 0 none) shows a star on the wave wherever
+the surface turns the sun's light to the eye, the brighter the more of the surface round it does so at once. A face
+does it as far as it bisects the way to the sun and the way to the eye - its nearness to that raised to
+**sunGlintStarSharpness** (8000) - and along a fold whole lines of faces do it exactly, so what marks a place out is the
+breadth of the highlight there: a flat stretch of a fold turned just so shows a broad one, a tight curl a hair's
+breadth. Nothing of the stars is timed or kept from frame to frame: each frame the surface is read anew, so a star
+comes as a fold flattens into the light, slides as it rolls, and goes as it curls or turns away - the wave's motion
+and the sun's, and nothing else. At most **sunGlintStarCount** (24, up to 512), the brightest; **sunGlintStarSize** (3 % of the
+screen's height) across at their brightest. They are as bright as the sun is up, the scene is faded in, and the
+wave's own brightness stands (the music's gain on it); at **sunGlintStars** 0 the surface is not even read.
+**sunGlintMaru** (1) puts one on Nagare-maru, where its glass turns the sun's light to the eye - on its rim towards
+the sun, gliding as it rocks, as bright as its best face turns it - a sprite in maru-chan's pass.
+
+**The glare** (**sunGlintGlare**, 0.25; 0 off) is the other way to a star, and wholly the picture's own: the sun's
+highlight on the wave is drawn into a small buffer - each pixel as bright as its face turns the sun to the eye, that
+raised to **sunGlintGlareSharpness** (200) - kept only where it is broad enough (**sunGlintGlareBreadth**, 0.08: the
+share of the pixels round a place that have to be lit), and drawn out along a lens's lines into streaks
+(**sunGlintGlareRays**: 4 to 16, 8 by default, each two a line of streaks costing as much as the others; **sunGlintGlareLength**, 10 % of the screen's height each way), their tips tinged
+as a rainbow, then added to the scene's light in the sun's colour. A star is then as big and as bright as the highlight
+that makes it and comes and goes with it, and a long thin highlight makes a long thin glare: nothing is placed,
+counted or timed. The buffer is sized so that the streaks are as many texels long whatever their length on the
+screen, and is freed while the glare is off. **sunGlintGlareResolution** (2) draws it finer or coarser: the buffer's
+height and the streaks' taps go with it (up to the screen's whole height from 2), and the cut gathers over the same
+share of the screen, so a higher one is crisper - finer cores, thinner streaks - at a cost growing with its cube: the
+default of 2 costs about 0.7 to 0.9 ms more a frame at 1080p than 1 does. Have the star glints, the glare, or both.
+
+### The wave's material under the sun
+
+Four more, each with its own switch at 0, each subtle on purpose, all but the glass gone with the sun:
+
+- **Flakes** (**sunFlakes**, 0.5; 0 none): tiny mirrors fixed in the sheet, as the flakes in a car's paint, each with
+  a lie of its own - the sheet's own face turned, by **sunFlakeSpread** (0.5), towards any way at all - flashing as
+  far as it bisects the way to the sun and the way to the eye (**sunFlakeSharpness**, 5000). They are laid out in the
+  sheet's own coordinates (a vertex's place in the mesh, from its index), one to a cell, so they move and turn with
+  the sheet: their twinkling is the wave's motion and the sun's, and nothing is timed. The cells are sized for the
+  screen - about **sunFlakeDensity** (1000, up to 2000) across its height, however near or edge on the sheet is, two
+  sizes of them fading into one another: past one to a pixel they cannot be told apart, and more is a finer shimmer
+  - and a glint is a round dot of the screen, **sunFlakeSize** (0.05 % of its height, never drawn finer than about a
+  pixel) across; **sunFlakeColour** (0.25) lets each stray from the sun's colour, as a pearl paint's do. Their numbers come
+  from whole-number arithmetic, so that every renderer draws the same flakes. The wave's mesh drawn again, added to
+  the scene's light under the exposure.
+- **Caustics** (**sunCaustics**, 0.08; 0 none): the net of light the sun throws through rippled water, as a gain on
+  the wave's own light through its own shading (`wavelight.rs`) - a little more along the net's lines, a little
+  less between. The light at a place is one over how far the rays landing there were spread by five ripples' slopes
+  (the determinant of where they land against where they left, the place a ray left found by a step back from where
+  it landed). **sunCausticSize** (0.5 of the screen's height where the wave lies) is a cell's size,
+  **sunCausticSpeed** (0.5) the ripples' pace, **sunCausticFocus** (0.6) how thin and bright the lines are. The net
+  lies in the plane square to the sun's rays; laid on the sheet from above it would be drawn out into strokes, the
+  sheet lying flat and being seen nearly edge on. **sunCausticFocus2** (0.3) is a second focus, and
+  **sunCausticFocusMix** (0, the first alone) where the focus sits between the two - the water's depth or its
+  ripples' height changing, the lines thinning and broadening; with **sunCausticFocusSway** (0 s, held) it swings out
+  to that place and back over that many seconds, eased at both ends. **sunCausticBlend** (0, one net) blends in a
+  second net, the same ripples' light gathered at sunCausticFocus2: thin bright lines over broad soft ones, as the
+  light lies at two depths at once.
+- **Clouds** (**sunClouds**, 1; 0 a clear sky): soft patches drifting over the sheet from above, under which the
+  sun's light - its sheen, star glints, flakes, glare and caustics - gives way for a moment, by this much.
+  **sunCloudCover** (0.5) is how much of the sky they cover, **sunCloudSize** (1.3 of the screen's height where the
+  wave lies) and **sunCloudSpeed** (0.15 of it a second) their size and drift, **sunCloudShade** (0.1) how much the
+  wave's own light dims under one too. Worked out a vertex at a time: they are soft, and the mesh is fine.
+- **Glass** (**waveGlass**, 0.02; 0 none, the console's look): the wave as a sheet of tinted glass. What lies behind
+  it takes the glass's colour the more of the glass the eye looks through - a trace where the sheet faces the eye,
+  deeper along its folds' edges, up to **waveGlassEdge** (6) times, as a pane's edge shows its colour. The colour is
+  the wave's own (**waveGlassOwnColour**, 1): the colour the wave has on the screen at each place, the backdrop's
+  behind it and its own light's together, its brightest channel taken to 1 so that only the hue counts - so the glass
+  goes with the month, the hour and the theme, and a grey wave makes clear glass. At 0 it is a colour of the glass's
+  own (**waveGlassRed**, **Green**, **Blue**: 0.45, 0.85, 0.8, a teal, what a thick piece lets through), and between
+  the two a mix, as of glasses laid on one another. A hundredth or two is where it looks best, so its slider runs by
+  ratio, a third of its way to each tenfold (`Meta::log`, which any setting can ask for). The wave's lit program
+  writes the depth beside its light, in the buffer's fourth channel, and a second composite - the console's with a
+  few lines more, made from its text and compiled only while the glass is on - takes the backdrop down by it. This
+  one does not need the sun.
+
+The caustics and the clouds move by the scene's clock, as the wave itself does; the flakes and the stars by the
+wave's motion alone. With all of these and **sunGlint** off, the console's own programs draw the frame, to the bit.
+
+### The sun's light in the water
+
+**sunShafts** (0.3; 0 none, the console's backdrop; the Backdrop tab) takes the backdrop as a volume of water lit
+from the sun, as the wave is: the light the water's ripples gather comes down through it as soft shafts fanning
+out from the sun's place, and the clouds (**sunClouds**) cut their shadows through it. It is a gain on the backdrop
+alone (`shafts.rs`) - taken in the composite before the wave's light is added, so it lies under the wave, the
+sparkles, Nagare-maru and the disco ball and touches none of them, keeps each month's colours, and goes through
+the exposure, the tone curve and the glare as the backdrop does. By day, with the sun; at night the console's
+composite draws, untouched.
+
+Each pixel gets the light of every place along its line of sight, less what the water takes on the way, and that
+sum is worked out exactly rather than sampled, which keeps it soft and still. The surface is twelve ripples, their
+ways a golden angle apart, sized and paced by the caustics' (**sunCausticSize** times **sunShaftSize**, 1;
+**sunCausticSpeed**). To first order a ripple brightens and darkens the light under it by its curvature, the same
+all the way down a sun's ray, so along a line of sight its light is a sine of the distance, whose sum against the
+water's exponential loss is `(A l + B b) l / (l^2 + b^2)`: `l` the loss over a unit of distance, `b` how fast the
+line of sight crosses the ripple, `A` and `B` the sine and cosine of its phase at the eye. Looking along the sun's
+rays a ripple shows whole; the faster a line of sight crosses it the more it evens out - on the screen a soft band
+through the sun's place for each ripple, brightening, dimming and leaning as it runs. Only the light is kept of
+them (the dark halves would meet at the sun as dark spokes). **sunShaftDepth** (2 screen heights where the wave
+lies) is the distance over which the water takes all but a third of the light - clearer water, thinner shafts;
+**sunShaftFall** (0.3) how much it takes over a screen's height going down, so the water is brighter up towards
+the surface; **sunShaftToSun** (2) how much the light gathers towards the sun; **sunShaftHaze** (1) how much
+the lit water glows as a whole - at 0 only the shafts brighten the backdrop and only the clouds darken it. The
+clouds are read at twelve places along the line of sight. All of it is worked out in a small buffer,
+**sunShaftDetail** (256) lines high whatever the screen's size, and read smoothly from it by a third and fourth
+composite made from the console's text, as the glass's is (with the glass, without it). About 0.06 ms of the GPU
+at 1080p on a mid-range desktop GPU; at 1080 lines, 1.5 ms.
+
+The shafts fan out from a place above the picture rather than from the sun itself, as the sun seen from under
+water stands higher than it is, the surface bending its light down: **sunShaftLift** (1; 0 to 1) raises their
+centre that much of the way from the sun to **sunShaftAbove** (1) of the screen's height over the top of the
+picture. The top lies at the same height whatever the screen's width, so at 1 the centre is never seen, on 4:3,
+16:9 or the widest screen; it only rises, a sun already higher staying where it is, and across it stays the sun's.
+At 0 the shafts fan out from the sun, as they first did, to the bit. Only the shafts move: the sun, its glint,
+flakes, caustics and clouds stay where they are. And under water the whole sky shows in a window overhead
+(Snell's), so the water glows brightest looking up, whatever the sun's way: **sunShaftSky** (0.5; 0 to 1) is how
+much of the light gathers towards straight up rather than towards the shafts' centre - at 1 evenly across the top
+of the picture, with no patch over the sun, the sun's way kept only by the shafts' lean; at 0 as before, to the
+bit. The glow the backdrop's own picture has near its sun is the console's, and stays.
+
 ## Disco ball
 
 **discoBall** (on; the Maru-time, etc. tab) brings a mirror ball down once the music theme has played heavy bass for
@@ -696,7 +1024,7 @@ swings on it - a pendulum of about three seconds, nudged by each kick - spins at
 and hangs there until the music ends, when it is drawn back up over `discoRiseSec` (42 s), as evenly. Drop now on the tab lowers it at once, until the music next ends. It needs the music to be heard: one of
 the visualizer's effects on.
 
-- The ball (`discoSizePx`, 84 px across, up to 256; supersampled at `discoBallSupersample`, 4x by default, as
+- The ball (`discoSize`, 7.8 percent of the screen's height across, up to 24; supersampled at `discoBallSupersample`, 4x by default, as
   maru-chan is: its shading worked out at n x n points a pixel and averaged, its edges softened over a sample) is no mesh: `disco.rs` draws it per pixel over its box, working out the
   sphere under each pixel - flat (`discoFlat`, on), seen square on with its rows of tiles level as an icon is, or seen
   from below as it hangs above the eye - turned by its spin, and finding the tile the pixel falls on. The tiles are laid
@@ -761,6 +1089,60 @@ the visualizer's effects on.
 - The perf overlay's steamboat has one too, while the scene's is out: hanging from the top of its sky by the moon,
   spinning, sparkling, with spots about it. The overlay shows the scene's as the *Disco ball* pass.
 
+**discoSpotsThroughWave** (0.5) is how much of the spots' light on the wave is drawn through the wave's own shading
+(`wavelight.rs`), as a gain on the light the console's program works out - the wave's own look, in the wave's own
+colours, glare and all - and how much the lit wave's pass adds over the finished frame, in the lights' colours: 0 all
+over the frame, as it was, 1 all through the wave. The ball's pattern is baked before the wave is drawn, for both.
+
+## 4th Wall
+
+A tab for looking at the scene from outside it: a camera of one's own, and the wave's wireframe. Nothing on it
+touches what is simulated - the wave is built, the particles emitted and maru-chan placed under the console's camera,
+its eye at (0, 0, 2) with a 53° vertical field of view - only what is drawn, as the poke's dolly moves only the
+drawing. The wave arrives in the renderers as clip coordinates, already projected by the console's camera, so another
+camera is one matrix on them, the console's projection and view undone and one's own applied (`fourth_wall.rs`),
+which the wave's vertex shaders multiply by and skip while the camera is the console's, so that the frame stays the
+same to the bit. The particles and the disco ball's lit wave go through the same camera; maru-chan, which projects on
+the CPU, takes its points into the new view as it projects them. The ball itself, its beams and its glints are drawn
+where they are on the screen, not through the camera.
+
+- `fourthWallFov` (53°) is the vertical field of view; `fourthWallCameraX`, `Y` and `Z` move the eye right, up and
+  back from the console's, in the scene's units; `fourthWallYaw` and `fourthWallPitch` turn it right and tilt it up,
+  about its own eye.
+- `fourthWallWidestField` (90°) answers screens wider than 16:9, which the XMB's scene was never drawn on: at a
+  fixed vertical field the horizontal one widens with the aspect, 83° at 16:9, 99° at 21:9, until the wave's left
+  end - which the XMB never showed, and which looks nothing like what people remember - comes into the frame.
+  Measured on the mesh over a minute, its inner corner crosses the frame's edge between the aspects 2.06 and 2.3, so
+  a 2:1 frame is the widest safe one: 90° across at the console's 53° vertical. The knob caps the horizontal field
+  there, narrowing the vertical one where a screen's own field would be wider: a 21:9 screen sees a little more than
+  16:9 does, a 32:9 one no more than 2:1, and the right end, which the XMB does show at times, is left alone. It does
+  nothing while the screen's own field is narrower, so at 16:9 the frame is the console's.
+- `fourthWallDisplayWidth` and `fourthWallDisplayHeight` (0: the window's own) pretend the display is another size:
+  the scene is drawn at that size - its aspect, its field, the sizes that are shares of its height - and fitted into
+  the window, with black bars where the shapes differ, or stretched over it (`fourthWallDisplayFit`), so that a 4K or
+  a 32:9 screen can be judged on any screen, in wallpaper mode too. Vulkan only: OpenGL draws straight into the
+  window. The panel and the overlay stay the window's.
+- `fourthWallHdrPreview` previews an HDR display on this one: the tone curve runs for `fourthWallPreviewPeak`
+  (1000 nits), as it would for that display, and the picture is shown either with the paper white at this screen's
+  white - the highlights above it clip, which shows what the display would add - or with the peak brought down to
+  this screen's white, which dims the picture but shows how the highlights roll off. Neither is the HDR picture; both
+  are honest views of what the display would be sent. OpenGL can do the first, not the second.
+- `fourthWallWireframe` draws the wave's mesh as lines through the same camera, over the finished frame or on its
+  own over black (the backdrop, the particles and maru-chan left out), at `fourthWallWireOpacity` (0.25): every
+  `fourthWallWireStep`th of its 128 rows and columns (every one, the mesh as it is; every 8th where it merges into
+  paint), and the cells' diagonals with `fourthWallWireDiagonals` - at every line, the strips' own. The lines are the
+  mesh's edges exactly, vertex for vertex through the vertex shader the wave itself goes through, with no depth, as
+  the wave has none: both sides show through each other, as its light does.
+- `monitors` (This monitor) is for more than one monitor, as the wallpaper. *Span all monitors* covers the whole
+  desktop with one scene, wherever the monitors lie: the widest field narrows it as it would a wide screen, and the
+  overlays keep to the main monitor's work area. *The backdrop on the others* keeps the scene on its monitor and
+  draws, behind each other monitor's icons, the same scene without its wave, particles, maru-chan or ball: the
+  backdrop alone at the clock's moment, through the composite, the tone curve, the glare, the tonemapper and the
+  grain, at the exposure auto exposure has reached on the main one (`extra.rs`: a window and a scene of its own for
+  each, sharing the renderer, drawn after the main frame without waiting for the display, auto exposure off in it
+  and the main one's boost added to its exposure). **Pretend another monitor** opens such a window on this monitor,
+  in window mode too, to see what the others would show; `--pretend-monitor` opens it at start.
+
 ## Season Pass
 
 **seasonPass** (the Backdrop tab; *In order* by default) is the app's own tour of the months' backdrops, in place of the
@@ -776,14 +1158,103 @@ Settings' Colour, a month held, wins. Its section shows a swatch of each month, 
 evaluated from the fits - each a toggle, the one showing glowing white as it breathes (a second up, a second down) with a play mark on it, and a line saying what the tour is doing: the month
 shown and the next (chosen ahead, shuffled too) with the time left, the fade under way, or what holds the colours instead.
 
+## Your firmware
+
+The Scene tab opens on **Firmware**: what Nagare reads of the console's own files, from the system software you
+installed in RPCS3 (`src/firmware.rs`, `scene/src/firmware.rs`). Nagare ships none of it and downloads none. RPCS3
+decrypts the update as it installs it, so `dev_flash`'s resources are plain files: Nagare holds no keys and decrypts
+nothing.
+
+- **Found by itself.** At a start with no firmware yet, Nagare looks where RPCS3 usually lives: unpacked a few folders
+  into your Desktop, Downloads, Documents or Games, installed under Programs or Program Files, through Scoop, or in its
+  config folder on Linux and macOS, and a folder's `config/vfs.yml` if it moves `dev_flash`. It reads only
+  folder names. **Choose folder...** takes an RPCS3 folder, a `dev_flash`, or anything inside one. **Look again**
+  searches afresh.
+- **A copy of its own.** It copies only the files it reads, in the firmware's own layout, into
+  `%LOCALAPPDATA%\Nagare\firmware\dev_flash\...` (on macOS `~/Library/Application Support/Nagare/firmware`, elsewhere
+  `$XDG_DATA_HOME/nagare/firmware`). That folder is local app data: it stays on this machine and never roams. A start
+  reads the copy and writes nothing; Look again and Choose write a file only where it differs. **Forget** deletes the
+  copy. The config keeps where it came from (`firmware`), or false once forgotten.
+- **What it reads** so far is `vsh/resource/qgl/lines.qrc` - Nagare's fits of it are where it falls back without one:
+  - its 24 month textures, drawn by the backdrop while **firmwareMonths** is on (the default, once a firmware is
+    read): exact to the texel, where the fits are 0.4 to 3.2 levels of 255 off, about 1.5 to 2.5 levels on the
+    finished frame;
+  - `particles/proc_iridescent.tga`, the sparkles' rainbow, while **firmwareIridescent** is on and the palette on the
+    Particles tab is still the default (a palette of your own always wins): the 16-colour fit is 19 levels off, rms.
+  - `textures/TGA/freslut1.tga`, the wave's rim light, is left to its fit, which is within 0.6 levels of it.
+
+  And `data/font`'s Rodin, the XMB's typeface (`SCE-PS3-RD-*`, regular, bold and light, with their LATIN2 files):
+  while **firmwareFonts** is on, the settings are set in it, and so are the epilepsy warning and the benchmark, whose
+  font (**epilepsyWarningFont**) is Rodin by default - egui's own without a firmware. A copy made before Nagare read
+  the fonts is topped up from where it came from at the next start.
+
+  And `vsh/resource/system_plugin.rco`'s sounds, the XMB's own (Sony's ADPCM, decoded as they load), while
+  **uiSounds** is on: the cursor's tick as a scroll of the settings begins (after **uiSoundScrollIdleMs** still)
+  and every **uiSoundScrollPt** points it goes on, and as a tab is picked; the option menu's as they open and cancel's
+  as they close; and the system's ok and no (NG, "no good") as a firmware is read or not and as an update is found or
+  fails, while the settings show - and no as the Post or Resources tab turns its overlay on. Each reason has its own volume
+  (**uiSoundScrollVolume**, **uiSoundTabVolume**, **uiSoundOpenVolume**, **uiSoundCloseVolume**,
+  **uiSoundDoneVolume**, **uiSoundFailVolume**, **uiSoundOverlayVolume**), under **uiSoundVolume**, with a play button
+  beside it. The play buttons - those and the boot sound's - wear the XMB's own play symbol, `audioplayer_plugin.rco`'s
+  `tex_cp_play` (a GIM, decoded as it loads); without a firmware, a plain triangle. They are quiet, as the console's are: **uiSoundVolume**
+  takes them up to four times louder. One thread mixes them into a short WASAPI stream (**uiSoundLeadMs** ahead), open
+  only from the first sound to **uiSoundIdleSec** after the last.
+
+  `vsh/etc/version.txt` gives the version the panel shows.
+- **Tests.** `--test` reads no firmware unless `--firmware DIR` names one, read where it lies and never copied, so
+  the regression shots never depend on one.
+
 ## The start
 
 **startTransition** (the Scene tab's Start, the first of its enhancements) chooses how the scene comes in as Nagare starts. *XMB start* (the default)
 is the console's: the wave and the sparkles coming in under the light of 10:00, before the background the user chose
-takes over, as it did once a user was loaded. *Background fade* shows the scene as the user chose it at once, faded in
-from black as the background is shown again - the XMB's own transition - over `backgroundFadeMs`. It is read from the
+takes over, as it did once a user was loaded. *Background fade* shows the scene as the user chose it at
+once, faded in from black as the background is shown again - the XMB's own transition - over `backgroundFadeMs`. The
+regression shots (`cargo xtask shots`) keep the XMB's start, whatever the default. It is read from the
 config (or `--set`) before the first frame, and it applies wherever the start plays again: after the epilepsy
 warning, the benchmark or the card.
+
+As the XMB's start lets go of the clock, the backdrop leaves the start's 10:00 for the real time - and the sun crosses
+the sky. The console makes that hand-over as every tick of its clock, over a second, by a smoothstep. **startSunSec**
+(4 s) and **startSunCurve** (*easeInOutQuint*; *easeInOutExpo*, or *Smoothstep*, the console's) take it slower: the
+backdrop eases from its picture of 10:00 into the real time's, and the sun glint's sun slides along with it. The
+clock's ticks wait until it is over. The console-look shots set them back to 1 s and the smoothstep.
+
+### Boot sound
+
+**bootSound** (the Scene tab's Start; *Every start* by default) plays a sound of your own once as Nagare starts, as
+the background is first seen - with the XMB's start, after the first start's benchmark and card and after the
+epilepsy warning when it shows before the start:
+every start, or *Only when Windows starts Nagare* - the start Windows makes as you sign in, which Start with
+Windows' `Run` entry marks with `--startup` (an entry written before that is given the flag as Nagare next
+starts). **bootSoundVolume** (0.5) is how loud, against the file's own level. Both are read as Nagare starts.
+**Play the boot sound**, under them, plays it at once at that volume, whatever bootSound says; greyed out without a
+file, its tooltip says where to put one.
+
+Nagare ships no sound and fetches none. It plays `boot-sound.wav` from its config folder (`%APPDATA%\Nagare`), if
+there is one, and is silent without it (`src/boot_sound.rs`): the file is read whole - PCM of 8 to 32 bits or
+32-bit floats, any rate, one channel or more - and taken to stereo at the volume as Nagare starts, then played
+through WASAPI's shared mode with a second of buffer, by a thread raised above Nagare's own lowered priority and let
+out of its EcoQoS, so that a busy start cannot starve it. It is never played under `--test`, nor when Nagare is started again after a crash (the
+watchdog) or an update (the installer), which pass `--restarted`.
+
+The console's own start-up sound is in its firmware, which is Sony's and not Nagare's to hand out: in your own
+copy of it - `dev_flash/vsh/resource` of an RPCS3 install, say - it is `coldboot_stereo.ac3` (and
+`coldboot_multi.ac3`, the same in 5.1), ten seconds of AC-3. The console has had two: the first, an orchestra tuning
+up under the words Sony Computer Entertainment, until system software 3.00 (September 2009), which brought a new
+start with a new sound, another orchestral swell. A current firmware (4.93) holds only the later one; the first is
+in the files of a firmware before 3.00. Sony offers only the current update now; the Internet Archive's
+`ps3-official-firmwares` keeps every retail one from 1.02 to 4.91, with each file's MD5 and SHA-1. 2.60 or 2.53 are
+the ones to take: 2.70 to 2.80 also carry `coldboot2_*.ac3`, which seems to be the later sound, and it is
+`coldboot_stereo.ac3` that is wanted. That RPCS3 decrypts a 2.x update has not been tried here. Windows has no AC-3 decoder of its own any more, so the file is made once
+with ffmpeg:
+
+```
+cargo xtask boot-sound PATH\TO\coldboot_stereo.ac3
+```
+
+or, without the repository, `ffmpeg -i coldboot_stereo.ac3 -ac 2 -c:a pcm_s16le "%APPDATA%\Nagare\boot-sound.wav"`.
+Any other sound does as well. Delete the file, or set **bootSound** to *Off*, for silence.
 
 ## Epilepsy warning
 
@@ -947,10 +1418,27 @@ mesh (512 KB) and the particles' pool there between frames. The overlay shows wh
 
 The Resources tab's **renderer** (or `--renderer` for a run) draws the scene with Vulkan, the default, through
 [wgpu](https://wgpu.rs) - on macOS, which has no Vulkan of its own, with Metal; with OpenGL, the original renderer; or
-with **Software**, the system's software rasteriser on the CPU (WARP, through Direct3D 12, on Windows; a CPU Vulkan
-device such as lavapipe elsewhere, if one is installed) - for a PC whose GPU draws neither, at about 14 frames a second
-at 1280 × 720 on six cores. Changing it makes the window and its renderer again, behind the icons again if the scene was
-there; the wave, the particles and the backdrop go on where they were.
+with **Software**, Nagare's own renderer on the CPU (`scene/src/soft/`), with no graphics device at all - a fallback for
+a PC whose GPU draws neither, which the app also falls to when both fail. Changing it makes the window and its renderer
+again, behind the icons again if the scene was there; the wave, the particles and the backdrop go on where they were.
+
+The software renderer draws the scene to within a step of Vulkan: the backdrop, the wave with the app's lights on and
+through it, the light in the water, the sun's own light, the glare or the bloom, the tonemappers, the particles, the
+disco ball with its spots, glints and beams, maru-chan and the lanterns, and the 4th Wall tab's wireframe, with auto
+exposure and the grain. Its kernels are built twice, plain and for AVX2, which is taken where the CPU has it. Its frame
+is stretched straight into the window's buffer, which softbuffer blits to the window, and the panel, the cards and the
+overlays are painted over it on the CPU too (`soft/ui.rs`). What it does not draw is held off while it draws, the panel
+striking those settings through, their values kept: HDR, FXAA, the sharpening, supersampling, the panel's blur and the
+settings window's materials, the other monitors' scenes, maru-chan's supersampling, motion blur, scene light and
+reflection, the disco ball's supersampling, and the metering overlay. Being a fallback, it keeps out of the PC's way:
+on mains it holds the frame rate to the highest divisor of the refresh rate at which Nagare takes no more than
+**softwareCpuShare** (25%) of the whole CPU, measured every two seconds, and on a battery to **softwareBatteryFps**
+(about 5), never below **softwareMinFps**; a frame held that low runs as many simulation steps as its time holds, so the
+scene keeps the clock's pace. While the settings show, they answer at **softwareSettingsFps** (30) all the same: the
+simulations and the settings run at that rate, the scene is drawn at its own, and the frames between show its last
+picture under the settings drawn afresh, which costs little; the caps stand as they were meanwhile, and the CPU's share
+is measured afresh once the settings are put away. The CPU's share and the battery are read on Windows alone (elsewhere
+only the panel's cap applies). When the benchmark runs under it, its result says why the scene is on the CPU and what was decided.
 
 **tripleBuffering** (Resources; Vulkan and the software renderer) lets the display queue a finished frame ahead of the
 one it shows - wgpu's frame latency of 2, three images in the swap chain - so that a frame held up for less than a
@@ -965,8 +1453,9 @@ brightness, the camera's bounces - comes a frame closer to what is heard.
 that cannot keep up: under OpenGL into the frame's lower left, copied out and stretched (`antialias::Upscale`), under
 Vulkan into a canvas that much smaller (it multiplies `supersample`). The panel, the warning and the intro are drawn at
 the window's full size. **softwareLite** (on by default) leaves the heavier features out while the software renderer
-draws, chosen or fallen back to, without touching their settings: supersampling, maru-chan's supersampling, motion blur
-and scene light, the disco ball's supersampling, beams and floor, sharpening, FXAA, the settings' blur, renderScale above 0.5, and gpuWave (the spline mesh built on the CPU). The
+draws, chosen or fallen back to, without touching their settings: motion blur, the disco ball's beams, floor and
+spots, renderScale above 0.5, the sun's flakes, caustics and glare, the exponential bloom (the console's glare
+instead), the light in the water's detail above 128, and maru-chan's smoke - plain puffs, no more than **softwareLiteSteam** (12 of maruSteam's 69). The
 panel strikes those settings through and says so at its top.
 
 **When one fails.** The renderer asked for is tried first, then the others in turn: Vulkan, OpenGL, software. A
@@ -1047,10 +1536,10 @@ seconds, not the wall's.
 | `--test-date T`    | The date and time the scene starts at, as `2026-01-10T07:00:00`.                           |
 | `--test-dt S`      | The seconds each frame moves the clock on.                                                 |
 | `--size WxH`       | The window's size in pixels.                                                               |
-| `--set KEY=VALUE`  | Sets any numeric setting by its panel name (`glareMode=0`, `tonemap=2`), as if by hand; `musicPlaying=1` sets the scene's music playing, as the panel's Music does (for the music theme, the disco ball). |
+| `--set KEY=VALUE`  | Sets any numeric setting by its panel name (`glareMode=0`, `tonemap=2`), as if by hand, and locks it if the theme writes it (`exposure=0.3`), so that it holds; `musicPlaying=1` sets the scene's music playing, as the panel's Music does (for the music theme, the disco ball). |
 | `--shot SEC=FILE`  | Saves the frame drawn at that scene time as a PNG (the scene, and the panel with `--ui`, without the overlay). Repeatable. |
 | `--exit-after SEC` | Exits at that scene time.                                                                  |
-| `--report FILE`    | On exit, writes each stage's CPU time and each pass's GPU time (mean, median, 95th and 99th percentiles, worst), the process's CPU time and each thread's, and each frame's interval and stages (`each_frame`, where a spike lands), as JSON, and prints a summary. |
+| `--report FILE`    | On exit, writes each stage's CPU time and each pass's GPU time (mean, median, 95th and 99th percentiles, worst), the process's CPU time and each thread's, and each frame's interval and stages (`each_frame`, where a spike lands), as JSON, and prints a summary. Where the GPU counts it (Vulkan's pipeline statistics, OpenGL's ARB_pipeline_statistics_query), `gpu_work` adds each pass's work, a frame's mean: vertex and fragment shader invocations, primitives drawn and compute invocations - counts, which the GPU's clocks cannot change as they change its times, though they do not see the work inside a shader's loops. |
 | `--warmup SEC`     | The scene seconds left out of the report at the start (1).                                 |
 | `--set-at SEC:KEY=VALUE` | Sets one at that scene time, as the panel would (`renderer=1` switches to Vulkan mid-run; `musicPlaying` too; `sequence=N` starts a boot sequence, N its place in the Sequence dropdown, 1 the XMB's start). Repeatable. |
 | `--renderer API`   | Draws with Vulkan, OpenGL or software.                                                     |
@@ -1150,7 +1639,16 @@ source of truth: the constants, and the comments naming their firmware addresses
 | `scene/src/perf.rs`        | the app's own: the perf overlay                              |
 | `scene/src/steamboat.rs`   | the app's own: the perf overlay's steamboat, the music drawn   |
 | `scene/src/maru.rs`        | the app's own: maru-chan, the 3D boat on the wave             |
+| `scene/src/lantern.rs`     | the app's own: toro nagashi, lanterns adrift on Obon's nights  |
+| `scene/src/sunglint.rs`    | the app's own: the sun's glint, stars, flakes, glare, clouds |
+| `scene/src/wavelight.rs`   | the app's own: lights, caustics and glass through the wave's own shading |
+| `scene/src/shafts.rs`      | the app's own: the sun's light in the water behind the wave, a gain on the backdrop |
 | `scene/src/disco.rs`       | the app's own: the disco ball, heavy bass brings it down      |
+| `scene/src/fourth_wall.rs` | the app's own: the 4th Wall tab's camera and wireframe        |
+| `scene/src/hdr.rs`        | the app's own: HDR output and its preview, the way out         |
+| `scene/src/metering.rs`   | the app's own: the metering overlay, AE's logic over the frame |
+| `src/display.rs`          | the app's own: what the display reports through DXGI           |
+| `scene/src/tonemap_gt7.rs` | the app's own: Gran Turismo 7's tone mapping, baked to a LUT  |
 | `scene/src/warning.rs`     | the app's own: the photosensitive epilepsy warning            |
 | `scene/src/intro.rs`       | the app's own: the first start's benchmark screen and card    |
 | `src/machine.rs`           | the app's own: the drivers seen and the benchmark's result    |
@@ -1160,6 +1658,7 @@ source of truth: the constants, and the comments naming their firmware addresses
 | `src/tray.rs`              | the tray icon (Windows only)                                 |
 | `src/autostart.rs`         | the app's own: Start with Windows, for an installed copy     |
 | `src/settings_window.rs`   | the app's own: the settings in a window of their own         |
+| `src/extra.rs`            | the app's own: the other monitors' windows, and the pretended one |
 | `src/media.rs`             | the app's own: the system's media sessions, for autoMusic    |
 | `scene/src/audio.rs`       | the app's own: listening to the output in the music scene    |
 | `src/presence.rs`          | the app's own: the session locked or the display off (Windows only) |

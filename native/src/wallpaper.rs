@@ -72,6 +72,9 @@ unsafe fn host() -> Result<Host, String> {
 /// The window as it was before it went behind the icons, to put it back.
 pub struct Wallpaper {
     hwnd: HWND,
+    /// The parent it lies under, and whether it spans every monitor (the virtual screen) or covers its own.
+    parent: HWND,
+    span: bool,
     shown: bool,
     /// Whether it is layered, and so shown at once, see-through until its first frame.
     layered: bool,
@@ -81,23 +84,23 @@ pub struct Wallpaper {
 }
 
 impl Wallpaper {
-    /// Puts `hwnd` behind the desktop icons, covering the monitor it is on.
-    pub fn attach(hwnd: HWND) -> Result<Wallpaper, String> {
+    /// Puts `hwnd` behind the desktop icons, covering the monitor it is on - or, with `span`, every monitor.
+    pub fn attach(hwnd: HWND, span: bool) -> Result<Wallpaper, String> {
         unsafe {
             let host = host()?;
             let mut rect: RECT = std::mem::zeroed();
             GetWindowRect(hwnd, &mut rect);
             let mut saved = Wallpaper {
                 hwnd,
+                parent: host.parent,
+                span,
                 shown: false,
                 layered: false,
                 style: GetWindowLongPtrW(hwnd, GWL_STYLE),
                 ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
                 rect,
             };
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+            let m = cover_rect(hwnd, span);
             // Hidden until it is behind the icons: a window made visible before SetParent is shown, for a moment, as a
             // top-level one. Nothing is seen of it before `frame_presented` has its first frame: shown at once, it
             // covered the desktop for a moment with what it held before any frame - white, as winit's windows paint no
@@ -119,12 +122,8 @@ impl Wallpaper {
                 SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
             }
             SetParent(hwnd, host.parent);
-            // The monitor's rectangle, from the screen's coordinates into the parent's.
-            let m = info.rcMonitor;
-            let mut corners = [POINT { x: m.left, y: m.top }, POINT { x: m.right, y: m.bottom }];
-            MapWindowPoints(std::ptr::null_mut(), host.parent, corners.as_mut_ptr(), 2);
-            let (x, y) = (corners[0].x, corners[0].y);
-            let (w, h) = (corners[1].x - x, corners[1].y - y);
+            // The rectangle to cover, from the screen's coordinates into the parent's.
+            let (x, y, w, h) = in_parent(host.parent, m);
             // Just below the icons where they share the parent; otherwise the order is the parent's alone.
             let order = if host.below.is_null() { SWP_NOZORDER } else { 0 };
             let show = if saved.layered { SWP_SHOWWINDOW } else { 0 };
@@ -158,6 +157,19 @@ impl Wallpaper {
         !self.shown
     }
 
+    pub fn span(&self) -> bool {
+        self.span
+    }
+
+    /// Covers its own monitor again, or every monitor (`span`), where it lies: the monitors setting changed.
+    pub fn cover(&mut self, span: bool) {
+        self.span = span;
+        unsafe {
+            let (x, y, w, h) = in_parent(self.parent, cover_rect(self.hwnd, span));
+            SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, w, h, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+    }
+
     /// Takes the window back out from behind the icons, as it was, and has the desktop redraw its wallpaper. With
     /// `show` false, as the app exits, the window is left hidden rather than shown for its last moment.
     pub fn detach(self, show: bool) {
@@ -184,6 +196,28 @@ impl Wallpaper {
             refresh_wallpaper();
         }
     }
+}
+
+/// The screen rectangle a wallpaper window covers: the monitor it is on, or with `span` the virtual screen, every
+/// monitor's together, wherever they lie.
+unsafe fn cover_rect(hwnd: HWND, span: bool) -> RECT {
+    if span {
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        return RECT { left: x, top: y, right: x + w, bottom: y + h };
+    }
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+    info.rcMonitor
+}
+
+/// A screen rectangle in `parent`'s coordinates: its corner and its size.
+unsafe fn in_parent(parent: HWND, m: RECT) -> (i32, i32, i32, i32) {
+    let mut corners = [POINT { x: m.left, y: m.top }, POINT { x: m.right, y: m.bottom }];
+    MapWindowPoints(std::ptr::null_mut(), parent, corners.as_mut_ptr(), 2);
+    let (x, y) = (corners[0].x, corners[0].y);
+    (x, y, corners[1].x - x, corners[1].y - y)
 }
 
 /// Setting the wallpaper to itself, without saving it, has the desktop repaint what the scene covered.

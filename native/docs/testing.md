@@ -14,7 +14,7 @@ they do *not*, and how to add to them.
 ## Layer 1 — unit tests
 
 ```
-cargo xtask check      # clippy (3 targets + xtask), warnings as errors, then `cargo test --release`
+cargo xtask check      # clippy (3 targets + xtask), warnings as errors, then `cargo test --workspace --release` (the scene library's tests too)
 cargo test --release   # just the tests
 ```
 
@@ -69,6 +69,27 @@ cargo xtask compare ../_shots/old ../_shots/new   # want: "all N shots are the s
 Both renderers must match. `compare` keys on file name, so `old` and `new` must be shot with the
 **same `SHOT_RUNS`** (don't edit the matrix between baseline and re-shot).
 
+### The console's look, against 0.1.6
+
+A baseline from the last change only proves that change. To prove that nothing *older* moved, that
+the enhancements still leave the console's own passes untouched when they are off, shoot with
+`--console-look` and compare with shots that 0.1.6 drew itself:
+
+```
+# once: 0.1.6's own exe, built from its tag in a checkout of its own (its own target dir: two copies
+# of the workspace share artifact names, and one build overwrites the other's), then its shots
+cargo xtask shots ../re-work/shots/v0.1.6 --exe PATH/TO/0.1.6/nagare.exe
+
+# any time after
+cargo xtask shots ../re-work/shots/console --console-look
+cargo xtask compare ../re-work/shots/v0.1.6 ../re-work/shots/console   # want: all 20 the same
+```
+
+`--console-look` sets back every default changed since 0.1.6 and switches off every enhancement added
+since (`CONSOLE_LOOK` in `xtask/src/main.rs`). A new setting that changes the look by default adds its
+off value there, or this comparison fails. `vkss` also takes 15 AE zones across: 0.1.6's zones were
+128 pixels of what it metered, which supersampling doubles.
+
 ### The matrix (`SHOT_RUNS` in `xtask/src/main.rs`)
 
 Each run draws the seeded fixed-clock scene with maru held on screen (`maruAt=0.4`) and shoots at
@@ -89,8 +110,9 @@ Why those knobs:
   wait on heavy bass — `disco.rs`), and lowered fast (`discoRiseSec=2`) so it's down by `t=6`.
 - The default runs leave `seasonPass` at its real default (On), so the day runs set it Off to
   exercise the **auto** month backdrop instead.
-- `vk-season` adds `startTransition=1` because the default `--test` run plays the XMB start
-  (`scene.sequence = "coldboot"`), during which the scene is **not "resting"** and Season Pass is
+- Every run plays the XMB start, the console's own, which `shots` asks for (`startTransition=0`,
+  the setting's default too, pinned in case it changes). `vk-season` adds `startTransition=1` because the
+  XMB start (`scene.sequence = "coldboot"`) is a time during which the scene is **not "resting"** and Season Pass is
   gated off (`scene.rs`); the background-fade start lets the scene rest so the forced month
   actually reaches the backdrop. Without it the run is a silent no-op (identical to the default).
 

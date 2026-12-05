@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 
-use crate::backdrop::{hour_of, Moment};
+use crate::backdrop::{hour_of, Ease, Moment};
 use crate::settings::{ParticleSettings, Params, Scene, WaveSettings};
 
 type Set = &'static [(&'static str, f64)];
@@ -246,6 +246,14 @@ fn whole(name: &str) -> bool {
     name == "colourShader"
 }
 
+/// The backdrop's day and night (BACKGROUND.mnu's, DAY_BACKDROP's names): how its program turns the hour into a picture.
+/// Under the native app's musicColourChoice (Normal color) they go with the program, whole: the music's set has none of
+/// its own, so mixed as colours are they would stand half way from the base's to the theme's, and the backdrop would
+/// show an hour of neither.
+fn day_and_night(name: &str) -> bool {
+    DAY_BACKDROP.iter().any(|(k, _)| *k == name)
+}
+
 /// The settings whose parameter a set can take outside its range, which the scene holds it to whenever it sets it
 /// (0x1dd78): DAYSPREAD, registered with a default of 0 below its range of 1 to 3 (0x23a54).
 fn held(name: &str, value: f64) -> f64 {
@@ -481,6 +489,9 @@ pub struct SceneThemes {
     handed: Option<Moment>,
     last_tick: Option<i64>,
     boot_handed: Option<f64>,
+    /// The XMB's start has handed its 10:00, and the clock's first tick after it is still to come: the hand-over
+    /// startSunSec and startSunCurve time.
+    after_boot: bool,
     /// Until when Season Pass's fade to a new month runs, which the clock's ticks leave alone.
     season_until: f64,
     // Event 0.
@@ -542,6 +553,7 @@ impl SceneThemes {
             handed: None,
             last_tick: None,
             boot_handed: None,
+            after_boot: false,
             season_until: 0.0,
             sent: None,
             brightness: 1.0,
@@ -591,6 +603,7 @@ impl SceneThemes {
         self.fade = None;
         self.applied_pair = None;
         self.handed = None;
+        self.after_boot = false;
         self.season_until = 0.0;
     }
 
@@ -604,8 +617,10 @@ impl SceneThemes {
     /// apart (0x12284, 0x11c58), over a second, but not while something holds the clock: the XMB's start until
     /// ShowGUI, a content's boot, or the music while its set is in or on its way out. The XMB's start hands it 10:00
     /// of the day over 7.5 s as it begins (BootBG2). The first frame hands the moment at once, as if the XMB had been
-    /// running.
-    pub fn backdrop_moment(&mut self, scene: &Scene, now: f64, at: NaiveDateTime, season: Option<Season>) -> Moment {
+    /// running. The first tick after the XMB's start - the jump from its 10:00 to the clock's moment, which the console
+    /// makes over a tick's second, as every tick - takes `after_start`: its seconds and its curve (startSunSec,
+    /// startSunCurve).
+    pub fn backdrop_moment(&mut self, scene: &Scene, now: f64, at: NaiveDateTime, season: Option<Season>, after_start: (f64, Ease)) -> Moment {
         let tick = now.floor() as i64;
         let serial = self.handed.as_ref().map_or(0, |h| h.serial + 1);
         let boot = self.playing.as_ref().filter(|p| p.name == "coldboot").map(|p| p.start);
@@ -624,14 +639,20 @@ impl SceneThemes {
         if let Some(start) = boot.filter(|s| Some(*s) != self.boot_handed) {
             self.boot_handed = Some(start);
             let date = at.date().and_hms_opt(BOOT_HOUR, 0, 0).unwrap();
-            self.handed = Some(Moment { date, seconds: BOOT_EASE, serial });
+            self.handed = Some(Moment { date, seconds: BOOT_EASE, serial, ease: Ease::Smooth });
+            self.after_boot = true;
         } else if self.handed.is_none() {
-            self.handed = Some(Moment { date: date(at), seconds: 0.0, serial });
+            self.handed = Some(Moment { date: date(at), seconds: 0.0, serial, ease: Ease::Smooth });
         } else if let Some(fade) = season.and_then(|s| s.fade) {
-            self.handed = Some(Moment { date: date(at), seconds: fade, serial });
+            self.handed = Some(Moment { date: date(at), seconds: fade, serial, ease: Ease::Smooth });
             self.season_until = now + fade;
         } else if Some(tick) != self.last_tick && !self.clock_held(now) && now >= self.season_until {
-            self.handed = Some(Moment { date: date(at), seconds: TICK, serial });
+            let (seconds, ease) = if std::mem::take(&mut self.after_boot) { after_start } else { (TICK, Ease::Smooth) };
+            self.handed = Some(Moment { date: date(at), seconds, serial, ease });
+            // A hand-over longer than a tick holds the ticks until it is over, as a Season Pass month does.
+            if seconds > TICK {
+                self.season_until = now + seconds;
+            }
         }
         self.last_tick = Some(tick);
         self.handed.clone().unwrap()
@@ -858,7 +879,7 @@ impl SceneThemes {
                 let mut b = l.goal_value(name, &settled);
                 if clock_mix > 0.0 && CLOCK_COLOUR_KEYS.contains(&name) {
                     let c = l.goal_value(name, &clock);
-                    b = if whole(name) { if clock_mix >= 0.5 { c } else { b } } else { b + (c - b) * clock_mix };
+                    b = if whole(name) || day_and_night(name) { if clock_mix >= 0.5 { c } else { b } } else { b + (c - b) * clock_mix };
                 }
                 let from = l.fade_from.get(name).copied().unwrap_or(b);
                 if put(l, io, name, if k < 1.0 { between(name, from, b, k) } else { b }) {

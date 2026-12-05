@@ -11,9 +11,10 @@
 use glow::HasContext;
 
 use crate::auto_exposure::AutoExposure;
-use crate::gl_util::{quad, texture, Gl, Program, Target, FULLSCREEN_VS};
+use crate::gl_util::{quad, texture, texture_3d, Gl, Program, Target, FULLSCREEN_VS};
 use crate::perf::Pass;
 use crate::settings::{NativeSettings, WaveSettings};
+use crate::tonemap_gt7;
 
 // The glare's textures, as the console sizes them: the screen squeezed to 128 x 540, then 128 x 64 and five halvings.
 pub(crate) const GLARE_W: i32 = 128;
@@ -185,13 +186,40 @@ const ISO_STOPS: [(f64, f64); 14] = [
 ];
 const GRAIN_SENSOR_WIDTH: f64 = 3424.0;
 
+/// The frame rate the grain is drawn at, as the front-end measures it (`set_frame_rate`), for the shutter's stops.
+static FRAME_RATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60f32.to_bits());
+
+/// Tells the grain the frame rate: the one observed, smoothed, or under --test the test clock's.
+pub fn set_frame_rate(fps: f32) {
+    FRAME_RATE.store(fps.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn frame_rate() -> f32 {
+    f32::from_bits(FRAME_RATE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The shutter's stops at `fps`: a camera at a higher frame rate opens its shutter for less of each second, and brings
+/// the darker exposure back with gain, as the ISO does - `grainShutter` stops of that gain per halving of the frame
+/// time, from `grainShutterBase`, where the amount is tuned. Exactly 0 at the base, so that a run at it stays the same
+/// to the byte.
+pub fn shutter_stops(n: &NativeSettings, fps: f32) -> f32 {
+    let base = n.grain_shutter_base.max(1.0) as f32;
+    let stops = n.grain_shutter as f32 * (fps.max(1.0) / base).log2();
+    if stops.abs() < 1e-4 {
+        0.0
+    } else {
+        stops.clamp(-4.0, 4.0)
+    }
+}
+
 pub fn grain_uniforms(n: &NativeSettings, width: i32) -> Grain {
     let iso = ISO_STOPS.iter().min_by(|a, b| (a.0 - n.grain_iso).abs().total_cmp(&(b.0 - n.grain_iso).abs())).map_or(0.0, |s| s.1);
     Grain {
         mode: n.noise_mode.round() as i32,
         amount: n.grain_amount as f32,
         scale: (GRAIN_SENSOR_WIDTH / width.max(1) as f64 / n.grain_size.max(0.05)) as f32,
-        iso_stops: iso as f32,
+        // The ISO's stops, and the shutter's at the frame rate: the same gain.
+        iso_stops: iso as f32 + shutter_stops(n, frame_rate()),
     }
 }
 
@@ -362,11 +390,103 @@ void main() {
   oColor = vec4(y + noise * 0.125, mask);
 }";
 
+// The composite with the wave as tinted glass (waveGlass): what lies behind the wave is taken down, colour by colour,
+// by how much of the glass the eye looks through there, which the wave's lit program wrote beside its light, in the
+// buffer's fourth channel (wavelight.rs). It is the composite above with those lines put in - made from its text, so
+// that the two cannot drift apart, and a program of its own, compiled and drawn only while the glass is on: with it
+// off the console's composite runs as it always did, to the bit. (A uniform's branch in the one program would not do:
+// the driver compiles the console's own arithmetic differently around it, and a pixel here and there comes out a
+// level off.) The glass's colour is one of its own, the wave's own, or between them (waveGlassOwnColour). The wave's
+// own is the colour the wave has on the screen here - the backdrop's and its light's together, as the composite is
+// about to add them - with its brightest channel taken to 1, so that only its hue counts and neither the scene's
+// fade nor the exposure moves the glass; in the dark, where a hue is noise, it runs out to clear glass.
+// uGlass: what each colour loses to all the glass the channel can hold, by the glass's own colour, its share;
+// uGlassOwn.x: how many times the wave's own colour, as what a thick piece lets through, all that glass takes.
+const GLASS_DECLARED: &str = "uniform vec4 uGlass;\nuniform vec4 uGlassOwn;\n";
+const GLASS_READ: &str = "  vec4 wave = texture(uWave, (gl_FragCoord.xy + 0.25) / uScreen);
+  vec2 code = min(wave.rg * uWaveScale, 1.0);
+  vec3 own = back + (code.r * 0.03125 + code.g * 0.5) * mix(uColour3, uColour4, uv.x);
+  own = max((own + 0.004) / (max(own.r, max(own.g, own.b)) + 0.004), 0.01);
+  back *= exp((uGlassOwn.x * log(own) - uGlass.rgb) * min(wave.a * uWaveScale, 1.0));
+";
+const CONSOLE_READ: &str = "  vec2 code = min(texture(uWave, (gl_FragCoord.xy + 0.25) / uScreen).rg * uWaveScale, 1.0);\n";
+
+// And with the sun's light in the water behind the wave (sunShafts, shafts.rs): a gain on the backdrop, read from
+// the small buffer that pass fills, before the wave's light is added and before the glass takes its share. The same
+// way: its lines put into the console's text, a program of its own.
+const VOLUME_DECLARED: &str = "uniform sampler2D uVolume;\n";
+const CONSOLE_BACK: &str = "  vec3 back = texture(uBack, uv).rgb * mix(uColour2, uColour1, uv.y);\n";
+const VOLUME_BACK: &str = "  vec3 back = texture(uBack, uv).rgb * mix(uColour2, uColour1, uv.y);\n  back *= max(1.0 + texture(uVolume, uv).r, 0.0);\n";
+
+/// The composite with the wave as tinted glass, with the light in the water, or with both: the console's with
+/// neither.
+pub fn composite_fs(glass: bool, volume: bool) -> String {
+    let mut fs = COMPOSITE_FS.to_string();
+    if glass {
+        fs = fs.replacen("out vec4 oColor;\n", &format!("{GLASS_DECLARED}out vec4 oColor;\n"), 1).replacen(CONSOLE_READ, GLASS_READ, 1);
+    }
+    if volume {
+        fs = fs.replacen("out vec4 oColor;\n", &format!("{VOLUME_DECLARED}out vec4 oColor;\n"), 1).replacen(CONSOLE_BACK, VOLUME_BACK, 1);
+    }
+    fs
+}
+
+/// Which of the composite's three other programs draws: None for the console's.
+pub fn composite_variant(glass: bool, volume: bool) -> Option<usize> {
+    (glass || volume).then(|| (glass as usize | (volume as usize) << 1) - 1)
+}
+
+/// The composite's uniforms, which the glass's composite has too, with uGlass.
+const COMPOSITE_UNIFORMS: &[&str] = &["uBack", "uWave", "uWaveScale", "uNoise", "uBoost", "uScreen", "uColour1", "uColour2", "uColour3", "uColour4", "uExposure", "uWhiteSqrRcp", "uThreshold", "uGamma", "uNoiseOn", "uNoiseRead", "uNoiseShot", "uNoiseChroma", "uNoiseSize", "uNoiseFrame", "uDesatOn", "uDesatStart", "uDesatRange", "uDesatWhiten", "uTonemap", "uNoiseMode", "uGrainAmount", "uGrainScale", "uGrainIso", "uGrainTex"];
+
+// A light of the app's own, drawn after the composite as though it had been in it (the sun's star glints, flakes and
+// glare, sunglint.rs): in the composite's units, it comes out as the composite would have written it alone - exposed,
+// by EXPOSURE and what auto exposure adds, and through the console's curve or, under a native tonemapper, left as
+// exposed light for the display pass - with its share of the glare's mask, and is added to the screen the composite
+// wrote. Under a native tonemapper that is exact; under the console's curve it is the curve of the light alone, which
+// is as good where the light stands out from what is behind it. uExpose: EXPOSURE, one over WHITE LEVEL squared, the
+// glare's threshold and _Gamma; uExposeMode: 1 under a native tonemapper.
+pub const EXPOSED: &str = "uniform sampler2D uBoost;
+uniform vec4 uExpose;
+uniform float uExposeMode;
+vec4 exposed(vec3 light) {
+  vec3 x = (uExpose.x + texelFetch(uBoost, ivec2(0), 0).r) * max(light, 0.0);
+  vec3 t = x * (1.0 + x * uExpose.y) / (1.0 + x);
+  float top = max(t.r, max(t.g, t.b));
+  float mask = top > 0.0 ? clamp((top - uExpose.z) * top / (8.0 * min(top, 1.0)), 0.0, 1.0) : 0.0;
+  return uExposeMode > 0.5 ? vec4(x, mask) : vec4(uExpose.w * t, mask);
+}
+";
+
+/// EXPOSED's uniforms: the frame's exposure as the composite drew with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Expose {
+    pub exposure: f32,
+    pub white_sqr_rcp: f32,
+    pub threshold: f32,
+    pub gamma: f32,
+    pub tonemapped: bool,
+}
+
+impl Expose {
+    pub fn new(u: &Uniforms, tonemapped: bool) -> Self {
+        Expose { exposure: u.exposure as f32, white_sqr_rcp: u.white_sqr_rcp as f32, threshold: u.threshold as f32, gamma: u.gamma as f32, tonemapped }
+    }
+
+    pub fn uniforms(&self) -> [(&'static str, Vec<f32>); 2] {
+        [("uExpose", vec![self.exposure, self.white_sqr_rcp, self.threshold, self.gamma]), ("uExposeMode", vec![if self.tonemapped { 1.0 } else { 0.0 }])]
+    }
+}
+
+/// What OpenGL draws after the composite, under its exposure: the screen it wrote, bound; the exposure; and auto
+/// exposure's texture, for EXPOSED.
+pub type Under<'a> = &'a mut dyn FnMut(&Target, &Expose, glow::Texture);
+
 // The native tonemappers. The console's light is a display's light already - its curve writes it straight to the
 // screen - so each takes it as a 2.2 display's into linear light, times uTmGain, through its curve, and back to the
 // display's 2.2 (AgX's fit comes out already in it), then sets its saturation about its Rec. 709 luminance.
 pub const TONEMAPPERS: &str = "const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
-vec3 encode(vec3 v) { return pow(clamp(v, 0.0, 1.0), vec3(1.0 / 2.2)); }
+vec3 encode(vec3 v) { return pow(clamp(v, 0.0, uTmRange), vec3(1.0 / 2.2)); }
 // ACES: Stephen Hill's fit of the RRT and ODT, with its input and output matrices (sRGB to AP1 and back).
 vec3 aces(vec3 v) {
   const mat3 into = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
@@ -418,22 +538,36 @@ float gt(float x) {
 vec3 hable(vec3 x) {
   return ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.5) + 0.06)) - 0.02 / 0.3;
 }
+// Gran Turismo 7: Polyphony's colour volume mapping of 2025, baked into a 3D table (tonemap_gt7.rs) along the light's
+// logarithm: uTmLutMap is the first stop, one over the stops' span, and the scale and offset onto the texels' centres.
+vec3 gt7(vec3 v) {
+  vec3 u = clamp((log2(max(v, 1e-7)) - uTmLutMap.x) * uTmLutMap.y, 0.0, 1.0) * uTmLutMap.z + uTmLutMap.w;
+  return texture(uTmLut, u).rgb;
+}
+// Under HDR (uTmRange over 1: hdr.rs) the curves made for SDR are stretched to the display's peak: each runs on the
+// light over the range and its result is scaled back by it, so that what clipped at the white rolls off to the peak
+// instead, the mid-tones kept where the mid-grey match puts them. Gran Turismo 7's has its own peak (tonemap_gt7.rs).
+// At a range of 1 the divisions and the products are exact, and nothing moves.
 vec3 tonemapped(vec3 x) {
   vec3 v = pow(max(x, 0.0), vec3(2.2)) * uTmGain * uTmMatch;
+  float r = uTmRange;
+  vec3 s = v / r;
   vec3 o;
   if (uTonemap == 1) {
-    o = encode(aces(v));
+    o = encode(r * aces(s));
   } else if (uTonemap == 2) {
-    o = clamp(agx(v), 0.0, 1.0);
+    o = r == 1.0 ? clamp(agx(v), 0.0, 1.0) : encode(r * pow(clamp(agx(s), 0.0, 1.0), vec3(2.2)));
   } else if (uTonemap == 3) {
-    o = encode(vec3(gt(v.r), gt(v.g), gt(v.b)));
+    o = encode(r * vec3(gt(s.r), gt(s.g), gt(s.b)));
   } else if (uTonemap == 4) {
-    o = encode(hable(2.0 * v) / hable(vec3(uTmHableWhite)));
+    o = encode(r * hable(2.0 * s) / hable(vec3(uTmHableWhite)));
+  } else if (uTonemap == 6) {
+    o = encode(gt7(v));
   } else {
-    float l = dot(v, LUMA);
+    float l = dot(s, LUMA);
     float w2 = uTmReinhardWhite * uTmReinhardWhite;
     float lo = l * (1.0 + l / w2) / (1.0 + l);
-    o = encode(v * (lo / max(l, 1e-6)));
+    o = encode(r * s * (lo / max(l, 1e-6)));
   }
   float l = dot(o, LUMA);
   return max(l + uTmSaturation * (o - l), 0.0);
@@ -529,6 +663,9 @@ uniform int uTmAgxLook;
 uniform float uTmGt[6];
 uniform float uTmHableWhite;
 uniform float uTmReinhardWhite;
+uniform sampler3D uTmLut;
+uniform vec4 uTmLutMap;
+uniform float uTmRange;
 out vec4 oColor;
 DESATURATE
 TONEMAPPERS
@@ -614,9 +751,15 @@ pub fn bloom_weights(s: &WaveSettings, n: &NativeSettings, octaves: usize) -> Ve
 
 /// The tonemappers' curves for a grey, as TONEMAPPERS has them: the light in, linear, and what reaches the screen,
 /// linear too (AgX's, which comes out as the display's, taken back to linear). A grey stays a grey through each one's
-/// matrices, whose rows add up to 1.
-fn tonemap_grey(n: &NativeSettings, v: f64) -> f64 {
-    match n.tonemap.round() as i32 {
+/// matrices, whose rows add up to 1. Under HDR (`range` over 1) the SDR curves are stretched to the peak as the
+/// shader stretches them.
+fn tonemap_grey(n: &NativeSettings, v: f64, range: f32) -> f64 {
+    let r = f64::from(range.max(1.0));
+    if n.tonemap.round() as i32 == 6 {
+        return f64::from(tonemap_gt7::ToneMapping::new(&gt7_params(n, range)).grey(v as f32));
+    }
+    let v = v / r;
+    r * match n.tonemap.round() as i32 {
         1 => {
             let a = v * (v + 0.0245786) - 0.000090537;
             let b = v * (0.983729 * v + 0.4329510) + 0.238081;
@@ -659,13 +802,13 @@ fn tonemap_grey(n: &NativeSettings, v: f64) -> f64 {
 
 /// The gain that brings mid-grey (0.18, linear) through the chosen tonemapper back to mid-grey, so that the mid-tones
 /// stay where the console has them and only the shadows and the highlights change: found by bisection, on the curves'
-/// rising stretch.
-pub fn mid_grey_gain(n: &NativeSettings) -> f64 {
+/// rising stretch. Under HDR the curve is the stretched one, so the mid-tones stay at the paper white.
+pub fn mid_grey_gain(n: &NativeSettings, range: f32) -> f64 {
     const GREY: f64 = 0.18;
     let (mut lo, mut hi) = ((1e-3f64).ln(), (1e3f64).ln());
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        if tonemap_grey(n, GREY * mid.exp()) < GREY {
+        if tonemap_grey(n, GREY * mid.exp(), range) < GREY {
             lo = mid;
         } else {
             hi = mid;
@@ -675,14 +818,55 @@ pub fn mid_grey_gain(n: &NativeSettings) -> f64 {
 }
 
 /// The uniforms TONEMAPPERS reads, which a program using it lists.
-pub const TONEMAP_UNIFORMS: [&str; 8] = ["uTonemap", "uTmGain", "uTmMatch", "uTmSaturation", "uTmAgxLook", "uTmGt", "uTmHableWhite", "uTmReinhardWhite"];
+pub const TONEMAP_UNIFORMS: [&str; 11] = ["uTonemap", "uTmGain", "uTmMatch", "uTmSaturation", "uTmAgxLook", "uTmGt", "uTmHableWhite", "uTmReinhardWhite", "uTmLut", "uTmLutMap", "uTmRange"];
 
-/// Sets TONEMAPPERS' uniforms on `p`, which is in use.
-pub fn set_tonemap(gl: &Gl, p: &Program, n: &NativeSettings) {
+/// Gran Turismo 7's knobs, as the settings hold them, with the curve's peak `range` times the paper white (1 in SDR,
+/// the display's peak over the paper white in HDR: `hdr::Hdr::range`).
+pub fn gt7_params(n: &NativeSettings, range: f32) -> tonemap_gt7::Params {
+    let white = n.tm_gt7_white as f32;
+    tonemap_gt7::Params { white, peak: white * range.max(1.0), blend: n.tm_gt7_blend as f32, contrast: n.tm_gt7_contrast as f32, toe: n.tm_gt7_toe as f32 }
+}
+
+/// Gran Turismo 7's table on the GPU, baked for the knobs it was last asked for; a texel until it is asked for.
+pub struct Gt7Lut {
+    pub tex: glow::Texture,
+    key: Option<[u32; 5]>,
+}
+
+impl Gt7Lut {
+    pub fn new(gl: &Gl) -> Self {
+        Gt7Lut { tex: texture_3d(gl, 1, Some(&[0.0, 0.0, 0.0, 1.0])), key: None }
+    }
+
+    /// Bakes the table again if Gran Turismo 7 is the curve and its knobs moved.
+    pub fn update(&mut self, gl: &Gl, n: &NativeSettings, range: f32) {
+        if n.tonemap.round() != 6.0 {
+            return;
+        }
+        let p = gt7_params(n, range);
+        if self.key != Some(p.key()) {
+            unsafe {
+                gl.delete_texture(self.tex);
+            }
+            self.tex = texture_3d(gl, tonemap_gt7::LUT_SIZE as i32, Some(&tonemap_gt7::bake(&p)));
+            self.key = Some(p.key());
+        }
+    }
+}
+
+/// Sets TONEMAPPERS' uniforms on `p`, which is in use, and binds the Gran Turismo 7 table to texture unit 7, which no
+/// pass uses for anything else; leaves unit 0 active.
+pub fn set_tonemap(gl: &Gl, p: &Program, n: &NativeSettings, lut: &Gt7Lut, range: f32) {
     unsafe {
+        gl.active_texture(glow::TEXTURE7);
+        gl.bind_texture(glow::TEXTURE_3D, Some(lut.tex));
+        gl.active_texture(glow::TEXTURE0);
+        gl.uniform_1_i32(p.u("uTmLut"), 7);
+        gl.uniform_4_f32_slice(p.u("uTmLutMap"), &tonemap_gt7::lut_map());
+        gl.uniform_1_f32(p.u("uTmRange"), range);
         gl.uniform_1_i32(p.u("uTonemap"), n.tonemap.round() as i32);
         gl.uniform_1_f32(p.u("uTmGain"), n.tm_gain as f32);
-        gl.uniform_1_f32(p.u("uTmMatch"), if n.tm_match != 0.0 { mid_grey_gain(n) as f32 } else { 1.0 });
+        gl.uniform_1_f32(p.u("uTmMatch"), if n.tm_match != 0.0 { mid_grey_gain(n, range) as f32 } else { 1.0 });
         gl.uniform_1_f32(p.u("uTmSaturation"), n.tm_saturation as f32);
         gl.uniform_1_i32(p.u("uTmAgxLook"), n.tm_agx_look.round() as i32);
         let gt = [n.tm_gt_max, n.tm_gt_contrast, n.tm_gt_linear_start, n.tm_gt_linear_length, n.tm_gt_black, n.tm_gt_pedestal];
@@ -756,6 +940,12 @@ pub struct PostProcess {
     hdr: Option<Target>,
     bloom: Option<Bloom>,
     composite: Program,
+    /// The composite with the wave as tinted glass (waveGlass), with the light in the water (sunShafts) or with
+    /// both, each made when first it draws.
+    composite_more: [Option<Program>; 3],
+    /// The light in the water's pass and its small buffer, while it is on (shafts.rs).
+    shafts: Option<Program>,
+    volume: Option<Target>,
     /// The film grain's tile and the sensor's scale it was baked at, while the grain is on.
     grain: Option<(Target, f32)>,
     grain_bake: Program,
@@ -768,6 +958,8 @@ pub struct PostProcess {
     bloom_up: Program,
     /// The app's auto exposure, which measures the screen the composite writes.
     pub ae: AutoExposure,
+    /// Gran Turismo 7's table, which the display pass and AE's metering read.
+    gt7: Gt7Lut,
 }
 
 impl PostProcess {
@@ -812,20 +1004,21 @@ impl PostProcess {
             screen: None,
             hdr: None,
             bloom: None,
-            composite: p(
-                COMPOSITE_FS,
-                &["uBack", "uWave", "uWaveScale", "uNoise", "uBoost", "uScreen", "uColour1", "uColour2", "uColour3", "uColour4", "uExposure", "uWhiteSqrRcp", "uThreshold", "uGamma", "uNoiseOn", "uNoiseRead", "uNoiseShot", "uNoiseChroma", "uNoiseSize", "uNoiseFrame", "uDesatOn", "uDesatStart", "uDesatRange", "uDesatWhiten", "uTonemap", "uNoiseMode", "uGrainAmount", "uGrainScale", "uGrainIso", "uGrainTex"],
-            ),
+            composite: p(COMPOSITE_FS, COMPOSITE_UNIFORMS),
+            composite_more: [None, None, None],
+            shafts: None,
+            volume: None,
             source: p(SOURCE_FS, &["uSrc"]),
             copy: p(COPY_FS, &["uSrc"]),
             gaussian: p(GAUSSIAN_FS, &["uSrc", "uStep", "uWeights", "uTaps"]),
             accumulate: p(ACCUMULATE_FS, &["uLevel0", "uLevel1", "uLevel2", "uLevel3", "uLevel4", "uLevel5", "uWeight"]),
-            display: p(DISPLAY_FS, &["uScreenTex", "uGlare", "uNoise", "uScreen", "uGlareWeight", "uDesatOn", "uDesatStart", "uDesatRange", "uDesatWhiten", "uGamma", "uTonemap", "uTmGain", "uTmMatch", "uTmSaturation", "uTmAgxLook", "uTmGt", "uTmHableWhite", "uTmReinhardWhite"]),
+            display: p(DISPLAY_FS, &["uScreenTex", "uGlare", "uNoise", "uScreen", "uGlareWeight", "uDesatOn", "uDesatStart", "uDesatRange", "uDesatWhiten", "uGamma", "uTonemap", "uTmGain", "uTmMatch", "uTmSaturation", "uTmAgxLook", "uTmGt", "uTmHableWhite", "uTmReinhardWhite", "uTmLut", "uTmLutMap", "uTmRange"]),
             bloom_down: p(BLOOM_DOWN_FS, &["uSrc", "uTexel", "uSource"]),
             bloom_up: p(BLOOM_UP_FS, &["uOctave", "uCoarser", "uTexel", "uWeight", "uHasCoarser"]),
             grain: None,
             grain_bake: p(GRAIN_BAKE_FS, &["uGrainScale"]),
             ae: AutoExposure::new(gl),
+            gt7: Gt7Lut::new(gl),
         }
     }
 
@@ -867,8 +1060,9 @@ impl PostProcess {
 
     /// Binds the wave's own buffer: cleared, its light added (ONE, ONE), red and green only - the two channels of
     /// _Encode `spline.rs` writes it in, which saturate at 8 bits as the console's do. For `subframes` more than one,
-    /// a float buffer instead, which adds them up unsaturated for the composite to average.
-    pub fn begin_wave(&mut self, gl: &Gl, width: i32, height: i32, subframes: usize) {
+    /// a float buffer instead, which adds them up unsaturated for the composite to average. With `alpha`, the fourth
+    /// channel too, where the lit program writes how much glass the eye looks through (waveGlass).
+    pub fn begin_wave(&mut self, gl: &Gl, width: i32, height: i32, subframes: usize, alpha: bool) {
         self.resize(gl, width, height);
         self.subframes = subframes.max(1);
         if self.subframes > 1 {
@@ -884,7 +1078,7 @@ impl PostProcess {
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE);
-            gl.color_mask(true, true, false, false);
+            gl.color_mask(true, true, false, alpha);
         }
     }
 
@@ -917,7 +1111,8 @@ impl PostProcess {
     /// Runs the passes and leaves the result in the window's framebuffer, at `width` x `height`, for the particles to
     /// draw over, with the colours dimmed by the renderer's fade and the tone curve times _Gamma. The exposure is the
     /// settings' plus what auto exposure adds, which runs on the GPU; the glare is the console's or, as `native` asks, the
-    /// exponential bloom.
+    /// exponential bloom. `glass` is the wave's glass as the composite takes it (wavelight.rs), and `under` draws
+    /// the app's own light under the exposure, onto the composite, before the glare is taken from it.
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
@@ -929,9 +1124,14 @@ impl PostProcess {
         gamma: f64,
         native: &NativeSettings,
         dt_sec: f64,
+        hdr: Option<&crate::hdr::Hdr>,
+        glass: [[f32; 4]; 2],
+        shafts: Option<&crate::shafts::Shafts>,
+        under: Option<Under>,
         mark: &mut dyn FnMut(Pass),
     ) {
         mark(Pass::Composite);
+        let range = hdr.map_or(1.0, |h| h.range());
         self.resize(gl, width, height);
         let u = uniforms(s, fade, gamma, native.glare_radius_factor());
         let octaves = native.bloom_octaves.round().clamp(1.0, BLOOM_MAX_OCTAVES as f64) as usize;
@@ -969,6 +1169,38 @@ impl PostProcess {
         }
         // The frame's noise, as the renderer fills it before the composite reads it.
         self.noise_count = fill_noise(&mut self.noise, self.noise_count, s.dither);
+        // The light in the water behind the wave: its small buffer, made as it comes on and freed as it goes.
+        match shafts {
+            Some(sh) => {
+                let (w, h) = sh.size();
+                if self.volume.as_ref().is_some_and(|t| (t.width, t.height) != (w as i32, h as i32)) {
+                    self.volume.take().unwrap().release(gl);
+                }
+                if self.volume.is_none() {
+                    self.volume = Some(Target::new(gl, w as i32, h as i32, true, glow::LINEAR));
+                }
+                if self.shafts.is_none() {
+                    self.shafts = Some(Program::new(gl, FULLSCREEN_VS, &crate::shafts::fs(), &["aPos"], crate::shafts::UNIFORMS));
+                }
+            }
+            None => {
+                if let Some(t) = self.volume.take() {
+                    t.release(gl);
+                }
+            }
+        }
+        // The composite: the console's, or with the wave as tinted glass, the light in the water or both, each made
+        // on its first use.
+        let (glassy, lit_water) = (glass[0][3] > 0.0, shafts.is_some());
+        let variant = composite_variant(glassy, lit_water);
+        if let Some(i) = variant.filter(|i| self.composite_more[*i].is_none()) {
+            let names: Vec<&'static str> = COMPOSITE_UNIFORMS.iter().copied().chain(["uGlass", "uGlassOwn"].into_iter().filter(|_| glassy)).chain(["uVolume"].into_iter().filter(|_| lit_water)).collect();
+            self.composite_more[i] = Some(Program::new(gl, FULLSCREEN_VS, &composite_fs(glassy, lit_water).replace("DESATURATE", DESATURATE).replace("TONEMAPPERS", TONEMAPPERS), &["aPos"], &names));
+        }
+        let composite = match variant {
+            Some(i) => self.composite_more[i].as_ref().unwrap(),
+            None => &self.composite,
+        };
         // What the composite writes: the console's 8-bit screen, or the exposed light under a native tonemapper.
         let screen = if tonemapped { self.hdr.as_ref().unwrap() } else { self.screen.as_ref().unwrap() };
         let wave = if self.subframes > 1 { self.wave_sum.as_ref().unwrap() } else { self.wave.as_ref().unwrap() };
@@ -990,8 +1222,14 @@ impl PostProcess {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&self.noise)),
             );
+            if let (Some(sh), Some(p), Some(t)) = (shafts, self.shafts.as_ref(), self.volume.as_ref()) {
+                gl.use_program(Some(p.prog));
+                crate::disco::set(gl, p, &sh.uniforms());
+                gl.uniform_4_f32_slice(p.u("uRay"), &sh.rays());
+                self.draw(gl, p, t, &[]);
+            }
 
-            let c = &self.composite;
+            let c = composite;
             gl.use_program(Some(c.prog));
             gl.uniform_1_i32(c.u("uBack"), 0);
             gl.uniform_1_i32(c.u("uWave"), 1);
@@ -1019,9 +1257,27 @@ impl PostProcess {
             gl.uniform_1_f32(c.u("uGrainIso"), grain.iso_stops);
             set_desaturate(gl, c, native);
             gl.uniform_1_i32(c.u("uTonemap"), native.tonemap.round() as i32);
+            if glassy {
+                gl.uniform_4_f32_slice(c.u("uGlass"), &glass[0]);
+                gl.uniform_4_f32_slice(c.u("uGlassOwn"), &glass[1]);
+            }
+            if lit_water {
+                gl.uniform_1_i32(c.u("uVolume"), 5);
+            }
         }
         let grain_tex = self.grain.as_ref().map_or(self.noise_tex, |(t, _)| t.tex);
-        self.draw(gl, &self.composite, screen, &[self.back.tex, wave.tex, self.noise_tex, self.ae.boost_texture(), grain_tex]);
+        let mut textures = vec![self.back.tex, wave.tex, self.noise_tex, self.ae.boost_texture(), grain_tex];
+        textures.extend(self.volume.as_ref().filter(|_| lit_water).map(|t| t.tex));
+        self.draw(gl, composite, screen, &textures);
+        if let Some(under) = under {
+            mark(Pass::SunGlint);
+            under(screen, &Expose::new(&u, tonemapped), self.ae.boost_texture());
+            unsafe {
+                gl.disable(glow::BLEND);
+                gl.bind_vertex_array(Some(self.quad));
+                gl.active_texture(glow::TEXTURE0);
+            }
+        }
 
         mark(Pass::Glare);
         let glare = if native.glare_mode != 0.0 {
@@ -1043,7 +1299,8 @@ impl PostProcess {
             gl.uniform_1_f32(d.u("uGlareWeight"), u.glare_weight as f32);
             set_desaturate(gl, d, native);
             gl.uniform_1_f32(d.u("uGamma"), u.gamma as f32);
-            set_tonemap(gl, d, native);
+            self.gt7.update(gl, native, range);
+            set_tonemap(gl, d, native, &self.gt7, range);
             for (unit, tex) in [screen.tex, glare, self.noise_tex].iter().enumerate() {
                 gl.active_texture(glow::TEXTURE0 + unit as u32);
                 gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
@@ -1066,13 +1323,13 @@ impl PostProcess {
                 gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
-            self.ae.update(gl, native, shown, dt_sec, None);
+            self.ae.update(gl, native, shown, dt_sec, None, &self.gt7, hdr);
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.viewport(0, 0, width, height);
             }
         } else {
-            self.ae.update(gl, native, screen, dt_sec, tonemapped.then_some(u.gamma));
+            self.ae.update(gl, native, screen, dt_sec, tonemapped.then_some(u.gamma), &self.gt7, hdr);
         }
     }
 
@@ -1161,5 +1418,32 @@ impl PostProcess {
             self.draw(gl, up, &bloom.up[l], &textures);
         }
         bloom.up[0].tex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The light in the water's composite likewise, alone and with the glass; with neither, the console's own.
+    #[test]
+    fn volume_composite_is_the_consoles_and_more() {
+        assert_eq!(composite_fs(false, false), COMPOSITE_FS);
+        let volume = composite_fs(false, true);
+        assert!(volume.contains(VOLUME_DECLARED) && volume.contains(VOLUME_BACK));
+        assert_eq!(volume.replace(VOLUME_DECLARED, "").replace(VOLUME_BACK, CONSOLE_BACK), COMPOSITE_FS);
+        let both = composite_fs(true, true);
+        assert_eq!(both.replace(VOLUME_DECLARED, "").replace(VOLUME_BACK, CONSOLE_BACK), composite_fs(true, false));
+        assert!(!COMPOSITE_FS.contains("uVolume"), "the console's composite knows nothing of the light in the water");
+        assert_eq!([composite_variant(false, false), composite_variant(true, false), composite_variant(false, true), composite_variant(true, true)], [None, Some(0), Some(1), Some(2)]);
+    }
+
+    /// The glass's composite is the console's with the glass's lines put in, each once, and nothing else changed.
+    #[test]
+    fn glass_composite_is_the_consoles_and_more() {
+        let glass = composite_fs(true, false);
+        assert!(glass.contains(GLASS_DECLARED) && glass.contains(GLASS_READ) && !glass.contains(CONSOLE_READ));
+        assert_eq!(glass.replace(GLASS_DECLARED, "").replace(GLASS_READ, CONSOLE_READ), COMPOSITE_FS);
+        assert!(!COMPOSITE_FS.contains("uGlass"), "the console's composite knows nothing of the glass");
     }
 }

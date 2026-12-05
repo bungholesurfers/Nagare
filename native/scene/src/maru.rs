@@ -77,7 +77,8 @@ void main() {
 // With the scene's light (`uLit`), all that is its own - the glass's body, its highlights, the paint and the smoke -
 // is lit by the scene around it, as `uLight` holds it (`PROBE_FS`): as bright as the frame is there and on the
 // whole, against a frame of middling brightness, and tinted its colour as far as `uTint`. What the glass shows of
-// the scene behind is the scene's already.
+// the scene behind is the scene's already. The lanterns' paper (`lantern.rs`) is lit by its candle alone, as bright
+// as its alpha says, and their light is a soft disc added over the scene, neither lit by the scene.
 pub const MARU_FS: &str = "#version 330 core
 in vec3 vNormal;
 in vec3 vView;
@@ -151,6 +152,41 @@ void main() {
     oColor = vec4(vColor.rgb * light * a, a);
     return;
   }
+  if (vKind > 5.5) {
+    // A drop of spray: a small bright bead, soft at its rim and drawn out along its flight, lit by the scene as the
+    // boat is; mostly light added over what lies behind it, as water catches the light.
+    float r = length(vNormal.xy);
+    float bead = exp(-r * r * 4.0) * smoothstep(1.0, 0.65, r);
+    float a = vColor.a * bead * uFade;
+    oColor = vec4(vColor.rgb * light * a, a * 0.3) * uWeight;
+    return;
+  }
+  if (vKind > 4.5) {
+    // A star glint, as the disco ball's (disco.rs): a bright core and a soft glow, four long rays with a rainbow's
+    // fringe and four brief ones between them, added over the scene.
+    // Turned a little, as a lens's blades are rarely square to the frame; its rays thin and long, fading smoothly.
+    vec2 uv = mat2(0.9659, -0.2588, 0.2588, 0.9659) * vNormal.xy;
+    float r = length(uv);
+    float core = exp(-r * r * 110.0) * 2.4;
+    float halo = 0.22 / (1.0 + 60.0 * r * r) * smoothstep(1.0, 0.5, r);
+    vec2 q = abs(uv);
+    float rays = exp(-q.y * 85.0) * pow(max(1.0 - q.x, 0.0), 2.2) + exp(-q.x * 85.0) * pow(max(1.0 - q.y, 0.0), 2.2);
+    vec2 dg = abs(mat2(0.7071, -0.7071, 0.7071, 0.7071) * uv);
+    float brief = exp(-dg.y * 130.0) * pow(max(1.0 - dg.x * 2.2, 0.0), 2.4) + exp(-dg.x * 130.0) * pow(max(1.0 - dg.y * 2.2, 0.0), 2.4);
+    vec3 fringe = 0.5 + 0.5 * cos(6.2832 * (r * 1.3 + vec3(0.0, 0.33, 0.67)));
+    vec3 star = vColor.rgb * (core + halo) + vColor.rgb * mix(vec3(1.0), fringe, 0.3 * smoothstep(0.15, 0.7, r)) * rays + vColor.rgb * 0.35 * brief;
+    oColor = vec4(star * vColor.a * uFade, 0.0) * uWeight;
+    return;
+  }
+  if (vKind > 3.5) {
+    // A lantern's light: a soft disc of its own, added over the scene.
+    float r = length(vNormal.xy);
+    float soft = clamp(1.0 - r, 0.0, 1.0);
+    soft = soft * soft;
+    float a = vColor.a * soft * uFade;
+    oColor = vec4(vColor.rgb * a, 0.0) * uWeight;
+    return;
+  }
   vec3 n = normalize(vNormal);
   vec3 v = normalize(-vView);
   vec3 l = normalize(vec3(-0.35, 0.8, 0.55));
@@ -159,7 +195,10 @@ void main() {
   float sky = pow(max(n.y, 0.0), 4.0);
   float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
   vec3 c;
-  if (vKind > 1.5) {
+  if (vKind > 2.5) {
+    // A lantern's paper, lit from within: its colour as bright as its candle, a little brighter seen square on.
+    c = vColor.rgb * vColor.a * (0.82 + 0.18 * max(dot(n, v), 0.0));
+  } else if (vKind > 1.5) {
     c = (vColor.rgb * (0.45 + 0.65 * diffuse) + vec3(1.0) * (0.9 * spec + 0.1 * sky)) * light;
   } else {
     // What lies behind, bent and frosted, each channel its own way.
@@ -208,6 +247,101 @@ void main() {
     }
   }
   oColor = c / (uFactor * uFactor) * uGain;
+}";
+
+// The boat's reflection on the wave (maruReflection), laid on the wave's own surface: the wave's mesh is drawn again,
+// and each of its pixels beside the boat shows the boat's image - its tile, the boat alone - as water would: the part
+// of the sheet next to the boat its waterline, and the further across the sheet from it the higher up the boat, so
+// that it lies turned over on the surface, wherever the surface goes, and nothing of the boat under its waterline
+// is in it. Across the sheet is counted in its lines (`aUv.x`, a line's index over 127) from the boat's own
+// (`uSheet.x`), in boat lengths a line on the side that shows below the boat (`uSheet.y`); along the boat is the
+// world's x from the boat's (`uBoat`: its x and its length). `uMapA` and `uMapB` take that place on the boat to its
+// tile: the tile's place for the boat's middle at its waterline, and its steps a boat length along and up. It fades
+// with the distance, is bent by small quick waves that grow with it, and thins with the sheet towards its edges.
+// `uLook`: its strength, the ripples' size, how many boat heights it is thrown over, and the time. `uBlur`: how much
+// of it is the blurred image (maruReflectionBlur) and how far that is spread, in boat lengths - both 0 with the blur
+// off, when its taps are not read: the blurred image is the tile over a round patch in the boat's own frame, 24
+// taps laid out as a sunflower's seeds, the middle ones counting most, and it may spill past the tile's edge by its
+// reach, where the tile itself has nothing. Premultiplied.
+pub const REFLECT_VS: &str = "#version 330 core
+in vec4 aPos;
+in vec4 aNormal;
+in vec2 aUv;
+uniform vec4 uClip;
+uniform vec2 uDolly;
+uniform mat4 uFourthWall;
+uniform bool uFourthWallOn;
+out vec3 vWorld;
+out vec2 vSheet;
+void main() {
+  vWorld = vec3(aPos.x * uClip.z / uClip.x, aPos.y / uClip.x, uClip.y - aPos.w);
+  vSheet = vec2(aUv.x * 127.0, aUv.y);
+  vec4 pos = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  gl_Position = uFourthWallOn ? uFourthWall * pos : pos;
+}";
+
+pub const REFLECT_FS: &str = "#version 330 core
+in vec3 vWorld;
+in vec2 vSheet;
+out vec4 oColor;
+uniform sampler2D uSrc;
+uniform vec2 uScale;
+uniform vec4 uBoat;
+uniform vec4 uSheet;
+uniform vec4 uMapA;
+uniform vec4 uMapB;
+uniform vec4 uLook;
+uniform vec4 uBlur;
+void main() {
+  // The boat's height over its waterline, in its lengths; the reflection is thrown uLook.z of that across the sheet.
+  float height = 0.8;
+  float across = (vSheet.x - uSheet.x) * uSheet.y;
+  float along = (vWorld.x - uBoat.x) / uBoat.w;
+  float far = across / (uLook.z * height);
+  vec4 c = vec4(0.0);
+  if (far > 0.0 && far < 1.0 && abs(along) < 1.0) {
+    float t = uLook.w;
+    // The ripples: a few waves of different lengths running across the reflection, each let go where it would run
+    // finer than the pixels can show - a reflection a few pixels deep is bent as a whole, not broken into steps.
+    float grain = fwidth(far);
+    float w1 = 1.0 - smoothstep(0.06, 0.16, 1.5 * grain);
+    float w2 = 1.0 - smoothstep(0.06, 0.16, 3.7 * grain);
+    float w3 = 1.0 - smoothstep(0.06, 0.16, 7.5 * grain);
+    float k = uLook.y * (0.004 + 0.03 * far);
+    float bx = w1 * sin(6.2832 * 1.5 * far + t * 3.1) + 0.6 * w2 * sin(6.2832 * 3.7 * far - t * 4.7 + along * 9.0) + 0.35 * w3 * sin(6.2832 * 7.5 * far + t * 6.3 - along * 17.0);
+    float by = 0.5 * w1 * sin(6.2832 * 1.3 * far - t * 2.3 + along * 6.0) + 0.3 * w2 * sin(6.2832 * 4.3 * far + t * 5.1);
+    vec2 uv = uMapA.xy + uMapA.zw * (along + k * bx) + uMapB.xy * (far * height + k * by);
+    // The blur's reach in the tile, each way: nothing with the blur off.
+    vec2 pad = uBlur.y * (abs(uMapA.zw) + abs(uMapB.xy));
+    vec2 smear = clamp((0.5 + 1.5 * far) * fwidth(uv), vec2(0.0), vec2(0.03)) * uScale;
+    if (uv.x > -pad.x && uv.x < 1.0 + pad.x && uv.y > -pad.y && uv.y < 1.0 + pad.y) {
+      vec4 seen = vec4(0.0);
+      if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
+        // The boat's image over the stretch of it each pixel covers, and a little more the further out: five taps.
+        vec2 reach = smear;
+        vec2 at = uv * uScale;
+        seen = textureLod(uSrc, at, 0.0) * 0.36;
+        seen += (textureLod(uSrc, at + reach, 0.0) + textureLod(uSrc, at - reach, 0.0) + textureLod(uSrc, at + vec2(reach.x, -reach.y), 0.0) + textureLod(uSrc, at + vec2(-reach.x, reach.y), 0.0)) * 0.16;
+      }
+      if (uBlur.x > 0.0) {
+        vec4 sum = vec4(0.0);
+        float total = 0.0;
+        for (int i = 0; i < 24; i++) {
+          float r = sqrt((float(i) + 0.5) / 24.0);
+          float a = float(i) * 2.39996;
+          vec2 tap = uv + uBlur.y * r * (uMapA.zw * cos(a) + uMapB.xy * sin(a));
+          float w = exp(-2.0 * r * r);
+          vec2 within = step(vec2(0.0), tap) * step(tap, vec2(1.0));
+          sum += textureLod(uSrc, tap * uScale, 0.0) * (w * within.x * within.y);
+          total += w;
+        }
+        seen = mix(seen, sum / total, uBlur.x);
+      }
+      float fade = pow(1.0 - far, 1.2) * smoothstep(0.0, 0.04, far);
+      c = seen * (uLook.x * fade * vSheet.y);
+    }
+  }
+  oColor = c;
 }";
 
 // The scene's light for maru-chan: each of a small map's texels the mean of its part of the frame (8 x 8 taps over
@@ -296,40 +430,152 @@ pub fn mouth(level: f32, hz: f32) -> f32 {
 /// How far a mouth eased to `open` shows open: shut below this.
 pub const MOUTH_SHUT: f32 = 0.06;
 
-type P3 = [f32; 3];
+pub(crate) type P3 = [f32; 3];
 
-fn add(a: P3, b: P3) -> P3 {
+#[inline]
+pub(crate) fn add(a: P3, b: P3) -> P3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn sub(a: P3, b: P3) -> P3 {
+#[inline]
+pub(crate) fn sub(a: P3, b: P3) -> P3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn mul(a: P3, k: f32) -> P3 {
+#[inline]
+pub(crate) fn mul(a: P3, k: f32) -> P3 {
     [a[0] * k, a[1] * k, a[2] * k]
 }
-fn dot(a: P3, b: P3) -> f32 {
+#[inline]
+pub(crate) fn dot(a: P3, b: P3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: P3, b: P3) -> P3 {
+#[inline]
+pub(crate) fn cross(a: P3, b: P3) -> P3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-fn normalize(a: P3) -> P3 {
+#[inline]
+pub(crate) fn normalize(a: P3) -> P3 {
     let l = dot(a, a).sqrt();
     if l > 1e-9 { mul(a, 1.0 / l) } else { [0.0, 1.0, 0.0] }
 }
 
-/// What a triangle is, as the shader takes it.
+/// What a triangle is, as the shader takes it: the boat's glass, smoke and paint, and the lanterns' paper, lit by
+/// its candle alone, and their light, a soft disc added over the scene (`lantern.rs`).
 const GLASS: f32 = 0.0;
 const SMOKE: f32 = 1.0;
-const PAINT: f32 = 2.0;
+pub(crate) const PAINT: f32 = 2.0;
+pub(crate) const GLOW: f32 = 3.0;
+pub(crate) const HALO: f32 = 4.0;
+/// A star glint, the sun's (`sunglint.rs`): a sprite added over the scene.
+pub(crate) const STAR: f32 = 5.0;
+/// A drop of spray: a bright bead drawn out along its flight.
+const DROP: f32 = 6.0;
+
+/// The sun as the boat takes it for its star glint (`sunglint.rs`): the way to it, its colour, how strong the star
+/// is, and its half-width on the screen, in the screen's half-heights.
+#[derive(Clone, Copy)]
+pub struct SunLight {
+    pub dir: P3,
+    pub colour: [f32; 3],
+    pub strength: f32,
+    pub size: f32,
+    /// How exactly a face has to turn the sun's light to the eye to glint (sunGlintStarSharpness).
+    pub sharpness: f32,
+}
+
+/// The boat's reflection on the wave, for the pass that draws it (`REFLECT_FS`): the boat's middle at its
+/// waterline on the screen (-1 to 1), and the steps there of a boat length along it and up it; its line of the
+/// sheet, in the mesh's lines, and the boat lengths a line across the sheet is, on the side that shows below the
+/// boat (its sign says which); the boat's x in the world and its length; how strong the reflection is, how big its
+/// ripples, how many boat heights it is thrown over, and the time; how much of it is the blurred image, and how far
+/// that is spread, in boat lengths - both 0 with the blur off.
+#[derive(Clone, Copy)]
+pub struct Reflect {
+    pub origin: [f32; 2],
+    pub along: [f32; 2],
+    pub up: [f32; 2],
+    pub line: f32,
+    pub per_line: f32,
+    pub x: f32,
+    pub length: f32,
+    pub strength: f32,
+    pub ripple: f32,
+    pub reach: f32,
+    pub time: f32,
+    pub blur: f32,
+    pub blur_radius: f32,
+}
+
+/// The reflection's pass's uniforms but the texture's and the camera's, by name (`Maru::reflection`).
+pub type ReflectUniforms = [(&'static str, [f32; 4]); 6];
+
+/// Where the wave's lines cross a place across the screen: the highest and the lowest of them there, the middle of
+/// their band's distance, and each crossing - how far along its line it lies (in vertices), which line, and where
+/// in the world.
+pub(crate) struct Crossing {
+    pub(crate) top: f32,
+    pub(crate) low: f32,
+    pub(crate) depth: f32,
+    points: Vec<(f32, usize, P3)>,
+}
+
+impl Crossing {
+    /// The surface there at the distance `depth`: its height - the highest, where the sheet folds over itself - and
+    /// where that lies among the lines' points (its row and its column, as `Wave::weigh` takes them). Off the band's
+    /// ends, the nearest crossing.
+    pub(crate) fn at_depth(&self, depth: f32) -> (f32, f32, f32) {
+        let place = |fx: f32, iy: f32, y: f32| (y, iy / 8.0 + 1.0, fx / 8.0 + 1.0);
+        let mut best: Option<(f32, f32, f32)> = None;
+        for w in self.points.windows(2) {
+            let ((fa, ia, a), (fb, ib, b)) = (w[0], w[1]);
+            if (a[2] - depth) * (b[2] - depth) <= 0.0 {
+                let k = if (b[2] - a[2]).abs() > 1e-6 { ((depth - a[2]) / (b[2] - a[2])).clamp(0.0, 1.0) } else { 0.5 };
+                let at = place(fa + (fb - fa) * k, ia as f32 + (ib as f32 - ia as f32) * k, a[1] + (b[1] - a[1]) * k);
+                if best.is_none_or(|b| at.0 > b.0) {
+                    best = Some(at);
+                }
+            }
+        }
+        best.unwrap_or_else(|| {
+            let nearest = self.points.iter().min_by(|a, b| (a.2[2] - depth).abs().total_cmp(&(b.2[2] - depth).abs())).unwrap();
+            place(nearest.0, nearest.1 as f32, nearest.2[1])
+        })
+    }
+}
+
+/// A drop of spray: where it is in the world, how it moves, how old it is, how big, and the water's height where it
+/// flew from, under which it is gone. A wisp of mist is one that hangs: soft, growing, never falling far.
+struct Drop {
+    at: P3,
+    velocity: P3,
+    age: f32,
+    life: f32,
+    size: f32,
+    seed: f32,
+    water: f32,
+    mist: bool,
+}
+
+/// The boat as the spray leaves it: its place and its axes in the world (along it, up it, towards the eye), how lively
+/// the spray is - how hard the boat is being thrown about, and the bass - the speed it sails at and the speed it is really moving at (none, held in place), how hard it has
+/// just come down on the water, and the water's height under it.
+struct Bow {
+    place: P3,
+    axes: [P3; 3],
+    lively: f32,
+    cruise: f32,
+    moving: f32,
+    splash: f32,
+    kicked: bool,
+    water: f32,
+}
 
 /// A corner of a triangle of the model: its place, its normal, its colour, and what it is.
 #[derive(Clone, Copy)]
-struct Corner {
-    p: P3,
-    n: P3,
-    c: [f32; 4],
-    kind: f32,
+pub(crate) struct Corner {
+    pub(crate) p: P3,
+    pub(crate) n: P3,
+    pub(crate) c: [f32; 4],
+    pub(crate) kind: f32,
 }
 
 // The 2D boat's colours; for glass the alpha is how strongly it tints what is seen through it.
@@ -342,6 +588,12 @@ const SKY: [f32; 4] = [0.62, 0.90, 1.0, 1.0];
 const MOUTH: [f32; 4] = [0.55, 0.12, 0.17, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const FLAG: [f32; 4] = [1.0, 0.62, 0.78, 1.0];
+
+/// The smoothstep of `x` from 0 to 1.
+fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
 
 /// `x`'s sign times |x| to the power `e`: the rims' rounding.
 fn spow(x: f32, e: f32) -> f32 {
@@ -583,6 +835,32 @@ pub struct Maru {
     /// The scene's light: how much of the new frame the light map takes (1 when the boat comes out), whether it lights
     /// the boat (maruSceneLight) and how far it tints it (maruSceneTint).
     pub light: [f32; 3],
+    /// Its spray's drops, and what is left over of the last frame's share of them.
+    drops: Vec<Drop>,
+    spray: f32,
+    /// How fast it last fell at its fastest, on its spring, since it last rose: what it comes down on the water with.
+    fell: f32,
+    /// Its height as last sailing, for how fast it rises and falls: None before its first frame out.
+    last_y: Option<f32>,
+    /// How hard it bears on the wave, against its weight at rest (1), eased.
+    bearing: f32,
+    /// Which side of its line the sheet shows below it on the screen, where its reflection lies: -1 the lines before
+    /// it, 1 the lines after, eased, and near 0 while the sheet is seen edge on there.
+    side: f32,
+    /// Its place across the world as last sailing.
+    place_x: f32,
+    /// How far along its line of the sheet it rides, in vertices (maruRide's Where it sails): None before its first
+    /// reading, and with the wave's top.
+    along: Option<f32>,
+    /// Whether anything in the list reads the frame - the boat's glass - or is lit by the light map taken from it,
+    /// as its paint, its smoke and its spray are and the lanterns' wood: the pass copies the frame and takes the map
+    /// only then. The front-end says so once the list is whole; sprites that are light alone, the sun's stars, need
+    /// neither, and a list of them alone is drawn without the copy.
+    pub reads_frame: bool,
+    /// Its wake, for the wave's own shading (wavelight.rs), and its reflection, for its pass: None while it is not
+    /// out, or they are off.
+    pub wake: Option<crate::wavelight::Wake>,
+    pub reflect: Option<Reflect>,
 }
 
 impl Default for Maru {
@@ -614,6 +892,17 @@ impl Default for Maru {
             bounds: None,
             shifts: Vec::new(),
             light: [1.0, 0.0, 0.0],
+            drops: Vec::new(),
+            spray: 0.0,
+            fell: 0.0,
+            last_y: None,
+            bearing: 1.0,
+            side: 0.0,
+            place_x: 0.0,
+            along: None,
+            reads_frame: false,
+            wake: None,
+            reflect: None,
         }
     }
 }
@@ -644,6 +933,18 @@ pub struct Frame<'a> {
     pub height: i32,
     /// How far the eye is drawn forward this frame (the pokes' and the music's bounce).
     pub dolly: f64,
+    /// The sun, for the boat's star glint (`sunglint.rs`): None with the glint off, or the sun down.
+    pub sun: Option<SunLight>,
+}
+
+/// The wave's camera's p11: one over the tangent of half its field of view.
+pub fn p11_of_camera() -> f32 {
+    1.0 / (CAMERA.fovy as f32 * 0.5).tan()
+}
+
+/// Maru-chan's length in pixels on a screen `height` high: `maruSize` percent of it.
+fn size_px(s: &NativeSettings, height: i32) -> f32 {
+    (s.maru_size.max(0.1) as f32 / 100.0 * height.max(1) as f32).max(4.0)
 }
 
 /// The glass's uniforms for a frame `width` x `height`: how far its surface bends the view, the frost's reach and the
@@ -663,9 +964,12 @@ impl Maru {
 
     /// Sets off at once, whatever the schedule: the tab's Sail now.
     pub fn sail_now(&mut self, now: f64) {
+        self.side = 0.0;
+        self.last_y = None;
         self.voyage = Voyage::Sailing { since: now };
         self.height = None;
         self.float = None;
+        self.along = None;
     }
 
     /// Takes it off the screen now, its smoke too, waiting from `since` for a first voyage (none: until it is switched
@@ -673,6 +977,7 @@ impl Maru {
     pub fn dock(&mut self, since: Option<f64>) {
         self.voyage = Voyage::Waiting { since, first: true };
         self.puffs.clear();
+        self.drops.clear();
     }
 
     /// Moves it on and lays out the frame's triangles in `out`: none while it is not out.
@@ -709,6 +1014,8 @@ impl Maru {
                 self.voyage = Voyage::Sailing { since: f.now };
                 self.height = None;
                 self.float = None;
+                self.along = None;
+                self.last_y = None;
                 self.tilt = (0.0, 0.0);
             }
         }
@@ -716,7 +1023,7 @@ impl Maru {
         // Its way across: from just beyond the left edge to well beyond the right, EXIT more of the screen's width, so
         // that it and its smoke are long gone before it is; maruCrossSec is the time from edge to edge and beyond the
         // first margin, which sets its speed.
-        let margin = s.maru_size_px.max(4.0) as f32 / f.width.max(1) as f32 * 1.4;
+        let margin = size_px(s, f.height) / f.width.max(1) as f32 * 1.4;
         let span = 2.0 + margin + (margin + EXIT);
         if let Voyage::Sailing { since } = self.voyage {
             let p = (f.now - since) / (s.maru_cross_sec.max(1.0) * (span / (2.0 + 2.0 * margin)) as f64);
@@ -740,7 +1047,7 @@ impl Maru {
         // The light map takes in the frame at most LIGHT_HZ times a second, the time between carried over, so that it
         // eases alike at any frame rate - an uncapped benchmark's too.
         self.light_dt += dt;
-        let keep = if self.out.is_empty() {
+        let keep = if !self.reads_frame {
             self.light_dt = 0.0;
             1.0
         } else if self.light_dt >= 1.0 / LIGHT_HZ {
@@ -755,14 +1062,21 @@ impl Maru {
         self.boat = 0;
         self.bounds = None;
         self.shifts.clear();
-        if progress.is_none() && self.puffs.is_empty() || f.width <= 0 || f.height <= 0 {
+        self.wake = None;
+        self.reflect = None;
+        if progress.is_none() && self.puffs.is_empty() && self.drops.is_empty() || f.width <= 0 || f.height <= 0 {
             return;
         }
         let aspect = f.width as f32 / f.height as f32;
         let p11 = 1.0 / (CAMERA.fovy as f32 * 0.5).tan();
         let p00 = p11 / aspect;
         let eye = [0.0, 0.0, (CAMERA.eye[2] - f.dolly) as f32];
-        let size_px = s.maru_size_px.max(4.0) as f32;
+        // The 4th Wall tab's camera, if any: the boat is placed and turned under the console's, and its points taken
+        // into the other as they are projected.
+        let view = crate::fourth_wall::view(f.settings, aspect as f64);
+        // Its length in pixels: its share of the height. With the console's projection below, that is a fixed size in
+        // the scene, so that another camera (fourth_wall.rs) sees it as it sees the wave.
+        let size_px = size_px(s, f.height);
         // The bass: how loud, and how far it has just leapt over its slow level - heavy bass coming in at once.
         let bass = if f.heard.listening { f.heard.bass.clamp(0.0, 1.0) } else { 0.0 };
         self.bass_slow += (bass - self.bass_slow) * (1.0 - (-dt * 1.5).exp());
@@ -770,6 +1084,14 @@ impl Maru {
         let burst = leap > 0.12 && self.surge < 0.3;
         self.surge = (self.surge * (-dt * 3.0).exp()).max(leap * 2.5).min(1.0);
         let mut funnel_world = None;
+        // The bow at the waterline, where the spray flies from, and how lively it is; the waterline under the boat's
+        // middle, for its reflection; the sun's star, where it sits on the boat (from the eye) and how bright.
+        let mut bow_world: Option<Bow> = None;
+        // The reflection: its line of the sheet and a line's breadth there (signed to the side that shows below the
+        // boat), and the boat's middle at its waterline with a length along it and up it, as the eye sees them.
+        let mut sheet: Option<(f32, f32)> = None;
+        let mut mirror: Option<[P3; 3]> = None;
+        let mut star: Option<(P3, f32, SunLight)> = None;
         // Its size in the world as last sailing, which the smoke left behind keeps.
         let mut scale = self.scale;
         let flat = s.maru_flat != 0.0;
@@ -780,8 +1102,26 @@ impl Maru {
             // Its place across the screen, from beyond the left edge to beyond the right.
             let across = held.map_or(-1.0 - margin + span * progress, |x| 2.0 * x - 1.0);
             let ride = s.maru_ride_depth.clamp(0.0, 1.0) as f32;
-            if let Some((top, depth)) = Self::read_wave(wave, across, p00, p11, ride) {
+            // Where it rides, by maruRide: the wave's top where its lines cross the boat's place across the screen (or
+            // maruRideDepth of the way down to the lowest of them), whatever their distance; or one line of the sheet
+            // (maruRideLine: its middle), at that line's own height and distance there - the surface itself, and one
+            // curve of it, so that the boat cannot leap between folds that lie over one another. Either way, also
+            // where that lies among the lines' points, for its weight, and along the line, to stay on its stretch.
+            let own = s.maru_ride.round() == 1.0;
+            let line = s.maru_ride_line.clamp(0.0, 1.0) as f32;
+            let surface = |wave: &mut Wave, across: f32, depth: Option<f32>, hint: Option<f32>| -> Option<(f32, f32, f32, f32, f32)> {
+                if own {
+                    return Self::read_line(wave, across, p00, p11, line, hint);
+                }
+                let c = Self::read_crossing(wave, across, p00, p11, 16)?;
+                let (_, row, col) = c.at_depth(depth.unwrap_or(c.depth));
+                Some((c.top + (c.low - c.top) * ride, c.depth, row, col, 0.0))
+            };
+            let mut rests = None;
+            if let Some((top, depth, row, col, along)) = surface(wave, across, self.height.map(|_| self.depth), self.along) {
                 self.top = top;
+                self.along = own.then_some(along);
+                rests = Some((row, col));
                 let ease = |v: f32, to: f32, rate: f32| v + (to - v) * (1.0 - (-dt * rate).exp());
                 match self.height {
                     None => {
@@ -789,8 +1129,9 @@ impl Maru {
                         self.depth = depth;
                     }
                     Some(h) => {
-                        self.height = Some(ease(h, top, 1.2));
-                        self.depth = ease(self.depth, depth, 0.8);
+                        // The surface under it, it keeps to closely; the wave's top, it follows at its ease.
+                        self.height = Some(ease(h, top, if own { 9.0 } else { 1.2 }));
+                        self.depth = ease(self.depth, depth, if own { 9.0 } else { 0.8 });
                     }
                 }
             }
@@ -828,8 +1169,8 @@ impl Maru {
             let gain = s.maru_tilt.max(0.0) as f32;
             let tilt = if gain > 0.0 {
                 let d = (size_px / f.width as f32 * 0.8).max(1e-4);
-                let target = match (Self::read_wave(wave, across - d, p00, p11, ride), Self::read_wave(wave, across + d, p00, p11, ride)) {
-                    (Some((behind, _)), Some((ahead, _))) => ((ahead - behind) / (2.0 * d * distance / p00)).atan() * gain,
+                let target = match (surface(wave, across - d, Some(self.depth), self.along), surface(wave, across + d, Some(self.depth), self.along)) {
+                    (Some((behind, ..)), Some((ahead, ..))) => ((ahead - behind) / (2.0 * d * distance / p00)).atan() * gain,
                     _ => self.tilt.0,
                 }
                 .clamp(-0.7, 0.7);
@@ -854,6 +1195,39 @@ impl Maru {
             self.shake_phase = (self.shake_phase + TAU * f.heard.shake_hz.max(0.0) * dt) % TAU;
             let bob = 0.05 * scale * (0.9 * t).sin() + 0.06 * scale * s.maru_bass_bounce.max(0.0) as f32 * bass * self.shake_phase.sin();
             let place = [across * distance / p00, height + 0.08 * scale + bob, self.depth];
+            self.place_x = place[0];
+            // Its weight on the wave (maruWeight): a dent in the wave's swell where it rests (`Wave::weigh`), a
+            // simulation of its own apart from the console's lines, which the boat rides in its turn. Buoyant, it bears
+            // down the harder as its spring throws it up, and lets go as it hops.
+            let weight = s.maru_weight.max(0.0) as f32;
+            if let (true, Some((row, col))) = (weight > 0.0, rests) {
+                let bearing = self.float.map_or(1.0, |(y, _)| (1.0 + (self.top - y) / (0.25 * scale).max(1e-6)).clamp(0.0, 2.5));
+                self.bearing += (bearing - self.bearing) * (1.0 - (-dt * 10.0).exp());
+                wave.swell_speed = s.maru_swell_speed.max(0.0);
+                wave.swell_damping = s.maru_swell_damping.max(0.0);
+                wave.weigh(row, col, weight * self.bearing, s.maru_weight_radius.max(0.3) as f32);
+            }
+            // Its wake, drawn in the wave's own shading (maruWake, wavelight.rs), and its reflection's waterline.
+            let wake = s.maru_wake.max(0.0) as f32;
+            if wake > 0.0 {
+                self.wake = Some(crate::wavelight::Wake { at: [place[0], height, self.depth], length: scale, strength: wake, trail: s.maru_wake_length.max(0.1) as f32, time: t % 1000.0 });
+            }
+            // Its reflection lies on the sheet beside it, on the side that shows below it on the screen: the lines a
+            // span before its own and a span after are read where it is, and the lower of them on the screen is that
+            // side - eased, and the reflection let go while neither is, the sheet seen edge on there.
+            if let (true, Some((row, _))) = (s.maru_reflection > 0.0, rests) {
+                let own_line = ((row - 1.0) * 8.0).clamp(0.0, (MESH - 1) as f32);
+                let (before, after) = ((own_line - 8.0).max(0.0), (own_line + 8.0).min((MESH - 1) as f32));
+                let read = |wave: &mut Wave, line: f32| Self::line_crossing(wave, across, p00, p11, line.round() as usize, self.along).map(|(_, p)| p);
+                if let (Some(a), Some(b)) = (read(wave, before), read(wave, after)) {
+                    let on_screen = |p: P3| p11 * p[1] / (eye[2] - p[2]).max(0.05);
+                    let boat_high = p11 * 0.6 * scale / distance;
+                    let to = ((on_screen(a) - on_screen(b)) / (0.5 * boat_high).max(1e-6)).clamp(-1.0, 1.0);
+                    self.side += (to - self.side) * (1.0 - (-dt * 4.0).exp());
+                    let breadth = dot(sub(b, a), sub(b, a)).sqrt() / (after - before).max(1.0) / scale.max(1e-6);
+                    sheet = Some((own_line, breadth));
+                }
+            }
             // Motion blur: where it was at moments back through the frame, from the very terms that move it - the
             // bob and the bass's bounce at their phases then, the spring's speed, the crossing - on the screen.
             if s.maru_motion_blur != 0.0 && dt > 0.0 {
@@ -947,6 +1321,56 @@ impl Maru {
                 corners.push((depth, [corner(0), corner(1), corner(2)]));
             }
             funnel_world = Some(add(mul(turn(self.model.funnel_top), scale), place));
+            if s.maru_reflection > 0.0 {
+                mirror = Some([to_view([0.0, -0.08, 0.0]), to_view([1.0, -0.08, 0.0]), to_view([0.0, 0.92, 0.0])]);
+            }
+            // The spray leaves the boat as it is now: the livelier the louder the bass and the faster it heaves, and
+            // in a splash as it comes down on the water - when its fall on its spring turns, as hard as it fell.
+            let rising = self.float.map_or(0.0, |(_, v)| v / scale.max(1e-6));
+            let mut splash = 0.0;
+            if rising < 0.0 {
+                self.fell = self.fell.min(rising);
+            } else {
+                splash = (-self.fell - 0.25).max(0.0);
+                self.fell = 0.0;
+            }
+            let cruise = (2.0 + 2.0 * margin) / s.maru_cross_sec.max(1.0) as f32 * distance / p00;
+            // How hard it is being thrown about: how fast it rises and falls, in its lengths a second - the wave under
+            // it, its spring, the bass's bounce - and how fast it rocks; its slow bob and a calm sea count for nothing.
+            let climb = self.last_y.map_or(0.0, |y| (place[1] - y) / (dt.max(1e-4) * scale.max(1e-6)));
+            self.last_y = Some(place[1]);
+            let stir = (climb.abs() + 0.35 * self.tilt.1.abs() - 0.12).clamp(0.0, 1.5);
+            bow_world = Some(Bow {
+                place,
+                axes,
+                lively: stir + 0.6 * bass,
+                cruise,
+                moving: if held.is_some() { 0.0 } else { cruise },
+                splash,
+                kicked,
+                water: height,
+            });
+            // The sun's star glint (sunglint.rs): where the glass turns the sun's light to the eye - the place whose
+            // face best bisects the way to the sun and the way to the eye, the faces near as good weighed in so that
+            // it glides as the boat rocks - shown only where some face does it well.
+            if let Some(sun) = f.sun {
+                let (mut best, mut sum, mut at) = (0.0f32, 0.0f32, [0.0f32; 3]);
+                for (_, tri) in &corners {
+                    for c in tri.iter().filter(|c| c.kind != PAINT) {
+                        let d = dot(c.n, normalize(add(sun.dir, normalize(mul(c.p, -1.0))))).max(0.0);
+                        let w = d.powi(96);
+                        best = best.max(d);
+                        sum += w;
+                        at = add(at, mul(c.p, w));
+                    }
+                }
+                // As bright as its best face turns the light, and nothing else: its model's faces are a few degrees
+                // apart, so the lobe is held no narrower than they can meet.
+                let bright = best.powf(sun.sharpness.min(60.0)) * sun.strength;
+                if sum > 0.0 && bright > 1e-3 {
+                    star = Some((mul(at, 1.0 / sum), bright, sun));
+                }
+            }
             // Flat, every corner is projected at the boat's own distance: placed and sized by the scene's perspective,
             // drawn without it.
             if flat {
@@ -981,6 +1405,70 @@ impl Maru {
                 });
             }
         }
+        // The spray (maruSpray): fine beads of water from the bow, and it is the boat's motion that throws them. On a
+        // calm sea next to none fly; thrown about by the wave, bounced by the bass, rocked, it throws the more and the
+        // higher the harder it is thrown - tossed ahead of the bow and swept back over it, falling astern. The stern
+        // churns up a low few, a kick throws a handful, and coming down on the water throws a splash from all along
+        // the hull. Each bead flies as a thrown thing does, and is gone as it meets the water again; in the thick of
+        // it a little mist hangs at the bow.
+        let spray = s.maru_spray.max(0.0) as f32;
+        if let (true, Some(bow)) = (spray > 0.0, bow_world.as_ref()) {
+            let from = |m: P3| add(bow.place, mul(add(add(mul(bow.axes[0], m[0]), mul(bow.axes[1], m[1])), mul(bow.axes[2], m[2])), scale));
+            // In the boat's own frame: along it, up, and out to the side; the boat's own motion carries it on.
+            let thrown = |v: P3| add(mul(add(add(mul(bow.axes[0], v[0]), mul([0.0, 1.0, 0.0], v[1])), mul(bow.axes[2], v[2])), scale), [bow.moving, 0.0, 0.0]);
+            let back = bow.cruise / scale.max(1e-6);
+            let fling = 0.7 + 0.6 * bow.lively.min(1.5);
+            let mut budget = 700usize.saturating_sub(self.drops.len());
+            let mut bead = |me: &mut Self, at: P3, velocity: P3, life: f32, size: f32, mist: bool| {
+                if budget > 0 {
+                    budget -= 1;
+                    let seed = me.random();
+                    me.drops.push(Drop { at: from(at), velocity: thrown(velocity), age: 0.0, life, size: scale * size, seed, water: bow.water, mist });
+                }
+            };
+            self.spray += spray * (2.5 + 110.0 * bow.lively) * dt;
+            while self.spray >= 1.0 {
+                self.spray -= 1.0;
+                let (r1, r2, r3, r4) = (self.random(), self.random(), self.random(), self.random());
+                let side = if self.random() < 0.5 { -1.0 } else { 1.0 };
+                let x = 0.33 + 0.13 * r1;
+                let at = [x, -0.07, side * HULL_HALF * (1.0 - (x - 0.33) / 0.14).max(0.0)];
+                // Seen from its side, the plume shows along the boat and up: tossed ahead of the bow and swept back.
+                let v = [0.6 * r4 - back * (0.2 + 0.8 * r2), (0.5 + 1.3 * r3) * fling, side * (0.1 + 0.4 * r1) * fling];
+                bead(self, at, v, 0.45 + 0.6 * r3, 0.0045 + 0.007 * r2 * r2, false);
+                // In the thick of it, now and then a wisp of mist.
+                if bow.lively > 0.35 && r4 < 0.1 {
+                    bead(self, at, [-back * 0.5, 0.25 + 0.3 * r1, side * 0.15 * r2], 0.6 + 0.4 * r1, 0.035 + 0.02 * r3, true);
+                }
+                // And the stern's churn: a low bead for every few at the bow.
+                if r2 < 0.2 {
+                    bead(self, [-0.4 - 0.05 * r1, -0.07, (r4 - 0.5) * 0.2], [-back * (0.6 + 0.4 * r3), 0.15 + 0.25 * r1, (r4 - 0.5) * 0.25], 0.25 + 0.25 * r3, 0.004 + 0.004 * r1, false);
+                }
+            }
+            // A kick's handful from the bow, and a splash's ring from all along the hull.
+            let burst = if bow.kicked { 10.0 * spray } else { 0.0 } + (bow.splash * 60.0 * spray).min(140.0);
+            for _ in 0..burst as usize {
+                let (r1, r2, r3, r4) = (self.random(), self.random(), self.random(), self.random());
+                let side = if r4 < 0.5 { -1.0 } else { 1.0 };
+                let x = if bow.splash > 0.0 { -0.42 + 0.88 * r1 } else { 0.3 + 0.16 * r1 };
+                let hard = 0.7 + bow.splash.min(2.0);
+                let v = [(x * 0.6 - back * 0.3) * (0.4 + 0.6 * r2), (0.5 + 1.1 * r3) * hard, side * (0.3 + 0.9 * r2) * hard];
+                bead(self, [x, -0.07, side * HULL_HALF], v, 0.5 + 0.8 * r3, 0.005 + 0.009 * r2 * r2, false);
+            }
+        }
+        for drop in &mut self.drops {
+            drop.age += dt;
+            if drop.mist {
+                drop.velocity = mul(drop.velocity, (-1.6 * dt).exp());
+                drop.size += 0.5 * drop.size * dt;
+            } else {
+                drop.velocity[1] -= 3.2 * scale * dt;
+                // The air takes a little of its speed.
+                drop.velocity = mul(drop.velocity, (-0.5 * dt).exp());
+            }
+            drop.at = add(drop.at, mul(drop.velocity, dt));
+        }
+        self.drops.retain(|d| d.age < d.life && (d.mist || d.age < 0.12 || d.at[1] > d.water - 0.02 * scale));
         // Swirling, each wisp is carried besides by a flow that curls - the curl of a field of waves drifting in time,
         // which has no divergence, so that it eddies without bunching or thinning - the stronger as it ages and
         // spreads.
@@ -1014,11 +1502,25 @@ impl Maru {
                 (v[2], v, p.size, alpha, p.seed)
             })
             .collect();
+        // The spray's mist with the smoke's wisps: soft, thin, soon gone.
+        sprites.extend(self.drops.iter().filter(|d| d.mist).map(|d| {
+            let v = sub(d.at, eye);
+            let u = d.age / d.life;
+            (v[2], v, d.size, 0.2 * (d.age * 8.0).min(1.0) * (1.0 - u).powf(1.5), d.seed)
+        }));
         // Far to near: the boat's triangles, then the smoke over them.
         corners.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         sprites.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let project = |v: P3| [p00 * v[0], p11 * v[1], 0.0, -v[2]];
-        let project_boat = |v: P3| [p00 * v[0], p11 * v[1], 0.0, flat_w.unwrap_or(-v[2])];
+        let (q00, q11) = view.map_or((p00, p11), |v| v.scales(aspect));
+        let into = |v: P3| view.map_or(v, |c| c.to_view(v));
+        let project = |v: P3| {
+            let v = into(v);
+            [q00 * v[0], q11 * v[1], 0.0, -v[2]]
+        };
+        let project_boat = |v: P3| {
+            let v = into(v);
+            [q00 * v[0], q11 * v[1], 0.0, flat_w.unwrap_or(-v[2])]
+        };
         // Its colours as saturated as the maru-time tab says: none at all to begin with, white glass as the XMB's
         // icons are.
         let saturation = s.maru_saturation.max(0.0) as f32;
@@ -1058,51 +1560,164 @@ impl Maru {
                 corner(dx, dy, out);
             }
         }
+        // The spray's beads, each drawn out along its flight on the screen: the faster the longer.
+        for d in self.drops.iter().filter(|d| !d.mist) {
+            let v = sub(d.at, eye);
+            let (c, ahead) = (project(v), project(add(v, mul(d.velocity, 0.03))));
+            if c[3] <= 1e-4 || ahead[3] <= 1e-4 {
+                continue;
+            }
+            // Its flight on the screen, in the screen's own proportions; a still bead is round.
+            let flight = [(ahead[0] / ahead[3] - c[0] / c[3]) * aspect, ahead[1] / ahead[3] - c[1] / c[3]];
+            let wide = q11 * d.size / c[3];
+            let far = flight[0].hypot(flight[1]);
+            let (dir, long) = if far > 1e-6 { ([flight[0] / far, flight[1] / far], wide + 0.5 * far.min(4.0 * wide)) } else { ([1.0, 0.0], wide) };
+            let u = d.age / d.life;
+            let alpha = 0.8 * (d.age * 20.0).min(1.0) * (1.0 - u * u) * (0.55 + 0.45 * d.seed);
+            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let o = [dx * long * dir[0] - dy * wide * dir[1], dx * long * dir[1] + dy * wide * dir[0]];
+                out.extend_from_slice(&[c[0] + o[0] / aspect * c[3], c[1] + o[1] * c[3], 0.0, c[3]]);
+                out.extend_from_slice(&[dx, dy, 0.0, DROP]);
+                out.extend_from_slice(&[v[0], v[1], v[2], d.seed]);
+                out.extend_from_slice(&[0.9, 0.96, 1.0, alpha]);
+            }
+        }
+        // The sun's star, over the boat and its smoke.
+        if let Some((at, bright, sun)) = star {
+            let clip = project_boat(at);
+            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                out.extend_from_slice(&[clip[0] + dx * sun.size / aspect * clip[3], clip[1] + dy * sun.size * clip[3], 0.0, clip[3]]);
+                out.extend_from_slice(&[dx, dy, 0.0, STAR]);
+                out.extend_from_slice(&[at[0], at[1], at[2], 0.0]);
+                out.extend_from_slice(&[sun.colour[0], sun.colour[1], sun.colour[2], bright]);
+            }
+        }
+        // Its reflection (maruReflection): the boat's middle at its waterline and its axes on the screen, and its line.
+        let strength = s.maru_reflection.clamp(0.0, 1.0) as f32 * smooth((self.side.abs() - 0.1) / 0.4);
+        if let (true, Some((line, breadth)), Some([o, a, u])) = (strength > 0.0 && self.boat > 0, sheet, mirror) {
+            let ndc = |v: P3| {
+                let c = project_boat(v);
+                [c[0] / c[3], c[1] / c[3]]
+            };
+            let (o, a, u) = (ndc(o), ndc(a), ndc(u));
+            // The blur: none unless it is both mixed in and spread.
+            let blur = Some((s.maru_reflection_blur.clamp(0.0, 1.0) as f32, (s.maru_reflection_blur_radius / 100.0).clamp(0.0, 0.5) as f32)).filter(|b| b.0 > 0.0 && b.1 > 0.0).unwrap_or((0.0, 0.0));
+            self.reflect = Some(Reflect {
+                origin: o,
+                along: [a[0] - o[0], a[1] - o[1]],
+                up: [u[0] - o[0], u[1] - o[1]],
+                line,
+                per_line: breadth * self.side.signum(),
+                x: self.place_x,
+                length: scale,
+                strength,
+                ripple: s.maru_reflection_ripple.max(0.0) as f32,
+                reach: s.maru_reflection_length.max(0.05) as f32,
+                time: (f.now % 1000.0) as f32,
+                blur: blur.0,
+                blur_radius: blur.1,
+            });
+        }
+    }
+
+    /// The reflection's pass's uniforms but the texture's and the camera's, for either renderer: `rect` is the
+    /// boat's tile on the screen as `tile` gives it (its centre and half its size, -1 to 1). None with no reflection.
+    pub fn reflection(&self, rect: [f32; 4]) -> Option<ReflectUniforms> {
+        let r = self.reflect?;
+        let to_tile = |d: [f32; 2]| [0.5 * d[0] / rect[2], 0.5 * d[1] / rect[3]];
+        let origin = to_tile([r.origin[0] - rect[0], r.origin[1] - rect[1]]);
+        let (along, up) = (to_tile(r.along), to_tile(r.up));
+        Some([
+            ("uBoat", [r.x, 0.0, 0.0, r.length.max(1e-6)]),
+            ("uSheet", [r.line, r.per_line, 0.0, 0.0]),
+            ("uMapA", [origin[0] + 0.5, origin[1] + 0.5, along[0], along[1]]),
+            ("uMapB", [up[0], up[1], 0.0, 0.0]),
+            ("uLook", [r.strength, r.ripple, r.reach, r.time]),
+            ("uBlur", [r.blur, r.blur_radius, 0.0, 0.0]),
+        ])
     }
 
     /// The wave where the boat is across the screen (`across`, -1 to 1): where its lines cross that place, the
     /// highest of them - or `ride` of the way down from it to the lowest - and the middle of their band's distance, in
     /// the world; None if none crosses it.
-    fn read_wave(wave: &mut Wave, across: f32, p00: f32, p11: f32, ride: f32) -> Option<(f32, f32)> {
-        let world = |v: [f32; 4]| -> P3 { [v[0] / p00, v[1] / p11, CAMERA.eye[2] as f32 - v[3]] };
-        let (mut top, mut low, mut near, mut far, mut found) = (f32::MIN, f32::MAX, f32::MIN, f32::MAX, false);
-        // Each line read coarsely along, then the step it crosses there narrowed down by halves: a dozen vertices a
-        // line rather than all of them.
-        let across_of = |v: [f32; 4]| if v[3] > 1e-4 { Some(v[0] / v[3]) } else { None };
-        for iy in (0..MESH).step_by(16).chain(std::iter::once(MESH - 1)) {
-            let mut last: Option<(usize, f32)> = None;
-            let mut bracket = None;
-            for ix in (0..MESH).step_by(16).chain(std::iter::once(MESH - 1)) {
-                let Some(x) = across_of(wave.vertex(ix, iy)) else { continue };
-                if let Some((lix, lx)) = last {
-                    if (lx - across) * (x - across) <= 0.0 {
-                        bracket = Some((lix, ix));
-                        break;
-                    }
-                }
-                last = Some((ix, x));
-            }
-            let Some((mut lo, mut hi)) = bracket else { continue };
-            while hi - lo > 1 {
-                let mid = (lo + hi) / 2;
-                let (Some(xl), Some(xm)) = (across_of(wave.vertex(lo, iy)), across_of(wave.vertex(mid, iy))) else { break };
-                if (xl - across) * (xm - across) <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            let (lv, v) = (wave.vertex(lo, iy), wave.vertex(hi, iy));
-            let (Some(lx), Some(x)) = (across_of(lv), across_of(v)) else { continue };
-            let k = if (x - lx).abs() > 1e-6 { ((across - lx) / (x - lx)).clamp(0.0, 1.0) } else { 0.0 };
-            let p = world(std::array::from_fn(|i| lv[i] + (v[i] - lv[i]) * k));
+    pub(crate) fn read_wave(wave: &mut Wave, across: f32, p00: f32, p11: f32, ride: f32) -> Option<(f32, f32)> {
+        Self::read_crossing(wave, across, p00, p11, 16).map(|c| (c.top + (c.low - c.top) * ride, c.depth))
+    }
+
+    /// Where the wave's lines cross a place across the screen (`across`, -1 to 1), every `step`-th line read (and
+    /// the last): None if none crosses it.
+    pub(crate) fn read_crossing(wave: &mut Wave, across: f32, p00: f32, p11: f32, step: usize) -> Option<Crossing> {
+        let (mut top, mut low, mut near, mut far) = (f32::MIN, f32::MAX, f32::MIN, f32::MAX);
+        let mut points = Vec::new();
+        for iy in (0..MESH).step_by(step.max(1)).chain(std::iter::once(MESH - 1)) {
+            let Some((along, p)) = Self::line_crossing(wave, across, p00, p11, iy, None) else { continue };
             top = top.max(p[1]);
             low = low.min(p[1]);
             near = near.max(p[2]);
             far = far.min(p[2]);
-            found = true;
+            points.push((along, iy, p));
         }
-        found.then_some((top + (low - top) * ride, 0.5 * (near + far)))
+        (!points.is_empty()).then_some(Crossing { top, low, depth: 0.5 * (near + far), points })
+    }
+
+    /// Where line `iy` of the surface crosses a place across the screen (`across`, -1 to 1): how far along the line
+    /// that is, in vertices, and where in the world. The line is read coarsely along, then the step it crosses there
+    /// narrowed down by halves - a dozen vertices rather than all of them. Should it cross there more than once, the
+    /// crossing nearest `hint` along it is taken (the first, without one), so that what follows a line stays on the
+    /// stretch of it that it was on.
+    fn line_crossing(wave: &mut Wave, across: f32, p00: f32, p11: f32, iy: usize, hint: Option<f32>) -> Option<(f32, P3)> {
+        let world = |v: [f32; 4]| -> P3 { [v[0] / p00, v[1] / p11, CAMERA.eye[2] as f32 - v[3]] };
+        let across_of = |v: [f32; 4]| if v[3] > 1e-4 { Some(v[0] / v[3]) } else { None };
+        let mut last: Option<(usize, f32)> = None;
+        let mut bracket: Option<(usize, usize)> = None;
+        for ix in (0..MESH).step_by(16).chain(std::iter::once(MESH - 1)) {
+            let Some(x) = across_of(wave.vertex(ix, iy)) else { continue };
+            if let Some((lix, lx)) = last {
+                if (lx - across) * (x - across) <= 0.0 {
+                    let nearer = |b: (usize, usize)| hint.map_or(0.0, |h| (0.5 * (b.0 + b.1) as f32 - h).abs());
+                    if bracket.is_none_or(|b| nearer((lix, ix)) < nearer(b)) {
+                        bracket = Some((lix, ix));
+                    }
+                    if hint.is_none() {
+                        break;
+                    }
+                }
+            }
+            last = Some((ix, x));
+        }
+        let (mut lo, mut hi) = bracket?;
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            let (Some(xl), Some(xm)) = (across_of(wave.vertex(lo, iy)), across_of(wave.vertex(mid, iy))) else { break };
+            if (xl - across) * (xm - across) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let (lv, v) = (wave.vertex(lo, iy), wave.vertex(hi, iy));
+        let (lx, x) = (across_of(lv)?, across_of(v)?);
+        let k = if (x - lx).abs() > 1e-6 { ((across - lx) / (x - lx)).clamp(0.0, 1.0) } else { 0.0 };
+        Some((lo as f32 + (hi - lo) as f32 * k, world(std::array::from_fn(|i| lv[i] + (v[i] - lv[i]) * k))))
+    }
+
+    /// The surface along one line of the sheet where it crosses a place across the screen (`across`, -1 to 1):
+    /// `line` says which, 0 the sheet's first line to 1 its last, between two of them their mean. Its height and
+    /// distance there, in the world, and where that lies among the lines' points (its row and its column, as
+    /// `Wave::weigh` takes them, and how far along the line in vertices, for the next reading's `hint`). One line
+    /// is one curve: what rides it cannot leap from one fold of the sheet to another, as the highest of all the
+    /// lines can. None if the line does not cross there.
+    pub(crate) fn read_line(wave: &mut Wave, across: f32, p00: f32, p11: f32, line: f32, hint: Option<f32>) -> Option<(f32, f32, f32, f32, f32)> {
+        let fy = line.clamp(0.0, 1.0) * (MESH - 1) as f32;
+        let (i0, k) = (fy.floor() as usize, fy.fract());
+        let a = Self::line_crossing(wave, across, p00, p11, i0, hint);
+        let b = if k > 0.0 { Self::line_crossing(wave, across, p00, p11, (i0 + 1).min(MESH - 1), hint) } else { None };
+        let (along, p) = match (a, b) {
+            (Some((fa, pa)), Some((fb, pb))) => (fa + (fb - fa) * k, add(pa, mul(sub(pb, pa), k))),
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => return None,
+        };
+        Some((p[1], p[2], fy / 8.0 + 1.0, along / 8.0 + 1.0, along))
     }
 }
 
@@ -1120,6 +1735,8 @@ pub struct MaruGl {
     probe: Option<Target>,
     probe_pass: Program,
     down: Program,
+    /// The pass that lays the boat's reflection on the wave, from its tile.
+    reflect: Program,
     quad: glow::VertexArray,
 }
 
@@ -1140,21 +1757,26 @@ impl MaruGl {
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             let down = Program::new(gl, crate::gl_util::FULLSCREEN_VS, DOWN_FS, &["aPos"], &["uSrc", "uTexel", "uScale", "uFactor", "uGain"]);
             let probe_pass = Program::new(gl, crate::gl_util::FULLSCREEN_VS, PROBE_FS, &["aPos"], &["uSrc", "uKeep"]);
-            MaruGl { program, vao, vbo, scene: None, tile: None, scratch: None, probe: None, probe_pass, down, quad: crate::gl_util::quad(gl) }
+            let reflect = Program::new(gl, REFLECT_VS, REFLECT_FS, &["aPos", "aNormal", "aUv"], &["uSrc", "uScale", "uBoat", "uSheet", "uMapA", "uMapB", "uLook", "uBlur", "uClip", "uDolly", "uFourthWall", "uFourthWallOn"]);
+            MaruGl { program, vao, vbo, scene: None, tile: None, scratch: None, probe: None, probe_pass, down, reflect, quad: crate::gl_util::quad(gl) }
         }
     }
 
     /// Draws the frame's triangles over the window's framebuffer, `width` x `height`, at the scene's `fade`, the glass
     /// reading a copy of the frame as it stands.
-    /// `maru` its frame; `factor`, above 1, draws the boat into a tile that many times the screen's pixels.
-    pub fn draw(&mut self, gl: &Gl, maru: &Maru, factor: i32, width: i32, height: i32, fade: f32) {
+    /// `maru` its frame; `factor`, above 1, draws the boat into a tile that many times the screen's pixels. `mesh` is
+    /// the wave's mesh as `spline.rs` draws it (its vertex array and index count) and `view` the 4th Wall's camera,
+    /// if any: the boat's reflection is laid on the mesh, read from the tile, so with one the boat is drawn into its
+    /// tile whatever `factor`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, gl: &Gl, maru: &Maru, factor: i32, width: i32, height: i32, fade: f32, mesh: (glow::VertexArray, i32), view: Option<&crate::fourth_wall::View>) {
         let vertices = &maru.out[..];
         if vertices.is_empty() || width <= 0 || height <= 0 {
             return;
         }
         let blurred = maru.shifts.len() > 1;
         let factor = factor.max(1);
-        let tile = maru.bounds.filter(|_| factor > 1 || blurred).and_then(|b| tile(b, width, height));
+        let tile = maru.bounds.filter(|_| factor > 1 || blurred || maru.reflect.is_some()).and_then(|b| tile(b, width, height));
         if let Some((px, _)) = tile {
             let (need_w, need_h) = ((px[2] * factor).min(4096), (px[3] * factor).min(4096));
             if self.tile.as_ref().is_none_or(|t| t.width < need_w || t.height < need_h) {
@@ -1186,24 +1808,29 @@ impl MaruGl {
         let probe = self.probe.as_ref().unwrap();
         let (refract, fog, aberration) = glass(width, height);
         unsafe {
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-            gl.read_buffer(glow::BACK);
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(scene.fbo));
-            gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            // The copy of the frame, for the glass - only while something in the list reads it.
+            if maru.reads_frame {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                gl.read_buffer(glow::BACK);
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(scene.fbo));
+                gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+            }
             gl.disable(glow::SCISSOR_TEST);
             gl.enable(glow::BLEND);
             gl.blend_equation(glow::FUNC_ADD);
-            // The scene's light, from the copy, eased into the map.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(probe.fbo));
-            gl.viewport(0, 0, probe.width, probe.height);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            gl.use_program(Some(self.probe_pass.prog));
-            gl.bind_vertex_array(Some(self.quad));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(scene.tex));
-            gl.uniform_1_i32(self.probe_pass.u("uSrc"), 0);
-            gl.uniform_1_f32(self.probe_pass.u("uKeep"), maru.light[0]);
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            if maru.reads_frame {
+                // The scene's light, from the copy, eased into the map.
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(probe.fbo));
+                gl.viewport(0, 0, probe.width, probe.height);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(self.probe_pass.prog));
+                gl.bind_vertex_array(Some(self.quad));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(scene.tex));
+                gl.uniform_1_i32(self.probe_pass.u("uSrc"), 0);
+                gl.uniform_1_f32(self.probe_pass.u("uKeep"), maru.light[0]);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, width, height);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -1275,8 +1902,29 @@ impl MaruGl {
                         gl.draw_arrays(glow::TRIANGLES, 0, maru.boat as i32);
                     }
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.viewport(px[0], px[1], px[2], px[3]);
                     gl.bind_vertex_array(Some(self.quad));
+                    // Its reflection, laid on the wave's mesh, from the tile; the boat goes over it.
+                    if let Some(uniforms) = maru.reflection(rect) {
+                        let r = &self.reflect;
+                        let aspect = width as f32 / height as f32;
+                        let dolly = crate::wave::subframes().last().map_or(0.0, |s| s.0);
+                        gl.viewport(0, 0, width, height);
+                        gl.use_program(Some(r.prog));
+                        gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
+                        gl.uniform_1_i32(r.u("uSrc"), 0);
+                        gl.uniform_2_f32(r.u("uScale"), tw as f32 / t.width as f32, th as f32 / t.height as f32);
+                        for (name, v) in uniforms {
+                            gl.uniform_4_f32(r.u(name), v[0], v[1], v[2], v[3]);
+                        }
+                        gl.uniform_4_f32(r.u("uClip"), p11_of_camera(), CAMERA.eye[2] as f32, aspect, 0.0);
+                        let [z, w] = crate::wave::dolly_clip(dolly);
+                        gl.uniform_2_f32(r.u("uDolly"), z, w);
+                        crate::spline::set_fourth_wall(gl, r.u("uFourthWall"), r.u("uFourthWallOn"), view, aspect as f64, dolly);
+                        gl.bind_vertex_array(Some(mesh.0));
+                        gl.draw_elements(glow::TRIANGLE_STRIP, mesh.1, glow::UNSIGNED_SHORT, 0);
+                        gl.bind_vertex_array(Some(self.quad));
+                    }
+                    gl.viewport(px[0], px[1], px[2], px[3]);
                     gl.use_program(Some(self.down.prog));
                     gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
                     gl.uniform_1_i32(self.down.u("uSrc"), 0);
@@ -1313,6 +1961,31 @@ impl MaruGl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One line of the sheet is one curve: read where it crosses a place, frame after frame, its height and distance
+    /// move as the wave does and never leap, as the surface at a fixed distance can between folds.
+    #[test]
+    fn a_line_of_the_sheet_never_leaps() {
+        let s = crate::settings::WaveSettings::default();
+        let mut wave = Wave::new();
+        let aspect = 16.0f32 / 9.0;
+        let p11 = 1.0 / (CAMERA.fovy as f32 * 0.5).tan();
+        let p00 = p11 / aspect;
+        for across in [-0.6f32, 0.0, 0.5] {
+            let (mut last, mut hint, mut most) = (None::<(f32, f32)>, None, 0.0f32);
+            for _ in 0..900 {
+                wave.update(&s, 1.0 / 60.0, aspect as f64, true);
+                let Some((height, depth, row, col, along)) = Maru::read_line(&mut wave, across, p00, p11, 0.5, hint) else { continue };
+                assert!((row - 8.9375).abs() < 1e-4 && (1.0..=17.0).contains(&col), "on the middle line, within it: {row} {col}");
+                if let Some((h, d)) = last {
+                    most = most.max((height - h).abs()).max((depth - d).abs());
+                }
+                (last, hint) = (Some((height, depth)), Some(along));
+            }
+            assert!(last.is_some(), "the middle line crosses at {across}");
+            assert!(most < 0.03, "no leap at {across}: {most} a frame at most");
+        }
+    }
 
     #[test]
     fn sings_with_heavy_low_bass() {

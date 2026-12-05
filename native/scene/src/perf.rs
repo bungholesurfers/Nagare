@@ -56,11 +56,14 @@ pub enum Stage {
     Panel,
     Overlay,
     Present,
+    /// The settings window, drawn after the swap, and the other monitors' windows (extra.rs).
+    Window,
+    Extras,
     Pacing,
 }
-const STAGES: usize = 12;
+const STAGES: usize = 14;
 const STAGE_NAMES: [&str; STAGES] =
-    ["Scene", "Listening", "Wave sim", "Wave draw", "Particle sim", "Particle draw", "Maru, disco", "AA + sharpen", "Panel", "Overlay", "Present", "Pacing"];
+    ["Scene", "Listening", "Wave sim", "Wave draw", "Particle sim", "Particle draw", "Maru, disco", "AA + sharpen", "Panel", "Overlay", "Present", "Settings window", "Other monitors", "Pacing"];
 const STAGE_HELP: [&str; STAGES] = [
     "sets, fade, moment",
     "music's response, sub-frames",
@@ -73,10 +76,12 @@ const STAGE_HELP: [&str; STAGES] = [
     "egui layout, records paint",
     "this overlay",
     "swap: vsync / GPU wait",
+    "its egui, blur, present (no wait)",
+    "their scenes, present (no wait)",
     "frame cap sleep",
 ];
 // The stages that are the app's own work, rather than waiting.
-const WORK: [Stage; 10] = [
+const WORK: [Stage; 12] = [
     Stage::Scene,
     Stage::Listen,
     Stage::WaveSim,
@@ -87,6 +92,8 @@ const WORK: [Stage; 10] = [
     Stage::Sharpen,
     Stage::Panel,
     Stage::Overlay,
+    Stage::Window,
+    Stage::Extras,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,14 +108,23 @@ pub enum Pass {
     Particles,
     Maru,
     Disco,
+    SunGlint,
     Fxaa,
     Sharpen,
     Panel,
     Overlay,
+    /// The settings window's egui and blur, in its own commands after the frame's.
+    Window,
 }
-pub const PASSES: usize = 14;
+pub const PASSES: usize = 16;
+
+/// A frame's work by pass, from the GPU's pipeline statistics: vertex shader invocations, primitives out of the
+/// clipper, fragment shader invocations and compute invocations (WORK_NAMES) - counts, which the clocks the GPU runs at
+/// cannot change, beside the times, which they can.
+pub type Work = [[u64; 4]; PASSES];
+const WORK_NAMES: [&str; 4] = ["vertices", "primitives", "fragments", "compute"];
 const PASS_NAMES: [&str; PASSES] =
-    ["Spline mesh", "Backdrop", "Wave", "Composite", "Glare", "Display", "AE", "Particles", "Maru-chan", "Disco ball", "FXAA", "Sharpen", "Panel", "Overlay"];
+    ["Spline mesh", "Backdrop", "Wave", "Composite", "Glare", "Display", "AE", "Particles", "Maru-chan", "Disco ball", "Sun glint", "FXAA", "Sharpen", "Panel", "Overlay", "Settings window"];
 const PASS_HELP: [&str; PASSES] = [
     "deformation + surface, compute",
     "64 x 32 gradient",
@@ -120,10 +136,12 @@ const PASS_HELP: [&str; PASSES] = [
     "lit flakes + glare sprites",
     "the glass boat and its smoke",
     "mirror ball, spots, glints",
+    "the wave drawn again, its sheen",
     "anti-aliasing the frame",
     "CAS over the frame",
     "egui, settings blur",
     "this overlay",
+    "its egui and blur",
 ];
 // Frames of queries in flight before their results are read.
 const RING: usize = 4;
@@ -132,6 +150,8 @@ const GRAPH_COLOUR: Color32 = Color32::from_rgb(0x9a, 0xa4, 0xb4);
 const CPU_COLOUR: Color32 = Color32::from_rgb(0x4f, 0xa8, 0xff);
 const GPU_COLOUR: Color32 = Color32::from_rgb(0xff, 0xa0, 0x40);
 const OVERLAY_COLOUR: Color32 = Color32::from_rgb(0xff, 0x6f, 0xb0);
+/// The settings window's band: loud on purpose, so that its cost is never taken for the scene's.
+const WINDOW_COLOUR: Color32 = Color32::from_rgb(0xe6, 0xff, 0x00);
 
 #[derive(Clone, Copy, Default)]
 struct Sample {
@@ -148,36 +168,53 @@ impl Sample {
 
 /// The frame's GPU work under OpenGL, bracketed by timer queries: per frame in a ring, a query for each interval timed,
 /// in the order issued, and the pass each was for - a pass timed in more than one interval adds them up.
+/// With ARB_pipeline_statistics_query, each interval also counts the work done (`Work`): a query for each of
+/// STATISTICS beside its timer's.
 struct GpuTimer {
     queries: Vec<Vec<glow::Query>>,
+    counts: Vec<Vec<[glow::Query; 4]>>,
+    counting: bool,
     issued: Vec<Vec<Pass>>,
     slot: usize,
     open: bool,
 }
 
+/// ARB_pipeline_statistics_query's targets, in WORK_NAMES' order.
+const STATISTICS: [u32; 4] = [0x82F0, 0x82F7, 0x82F4, 0x82F5];
+
 impl GpuTimer {
-    fn new() -> Self {
-        GpuTimer { queries: (0..RING).map(|_| Vec::new()).collect(), issued: (0..RING).map(|_| Vec::new()).collect(), slot: 0, open: false }
+    fn new(gl: &Gl) -> Self {
+        let counting = gl.supported_extensions().contains("GL_ARB_pipeline_statistics_query");
+        fn ring<T>() -> Vec<Vec<T>> {
+            (0..RING).map(|_| Vec::new()).collect()
+        }
+        GpuTimer { queries: ring(), counts: ring(), counting, issued: ring(), slot: 0, open: false }
     }
 
-    /// The times of the oldest frame in the ring, in milliseconds, if all its results are in, and the slot made free
-    /// for this frame's queries.
-    fn collect(&mut self, gl: &Gl) -> Option<[f64; PASSES]> {
+    /// The times of the oldest frame in the ring, in milliseconds, if all its results are in, with the work counted,
+    /// and the slot made free for this frame's queries.
+    fn collect(&mut self, gl: &Gl) -> Option<([f64; PASSES], Option<Work>)> {
         self.slot = (self.slot + 1) % RING;
         let issued = std::mem::take(&mut self.issued[self.slot]);
         if issued.is_empty() {
             return None;
         }
         let mut out = [0.0; PASSES];
-        for (q, pass) in self.queries[self.slot].iter().zip(&issued) {
+        let mut work = [[0u64; 4]; PASSES];
+        for (i, (q, pass)) in self.queries[self.slot].iter().zip(&issued).enumerate() {
             unsafe {
                 if gl.get_query_parameter_u32(*q, glow::QUERY_RESULT_AVAILABLE) == 0 {
                     return None;
                 }
                 out[*pass as usize] += gl.get_query_parameter_u32(*q, glow::QUERY_RESULT) as f64 / 1e6;
+                if let Some(counts) = self.counts[self.slot].get(i).filter(|_| self.counting) {
+                    for (n, q) in work[*pass as usize].iter_mut().zip(counts) {
+                        *n += gl.get_query_parameter_u32(*q, glow::QUERY_RESULT) as u64;
+                    }
+                }
             }
         }
-        Some(out)
+        Some((out, self.counting.then_some(work)))
     }
 
     fn begin(&mut self, gl: &Gl, pass: Pass) {
@@ -187,15 +224,32 @@ impl GpuTimer {
         let (queries, issued) = (&mut self.queries[self.slot], &mut self.issued[self.slot]);
         if issued.len() == queries.len() {
             queries.push(unsafe { gl.create_query().unwrap() });
+            if self.counting {
+                self.counts[self.slot].push(std::array::from_fn(|_| unsafe { gl.create_query().unwrap() }));
+            }
         }
-        unsafe { gl.begin_query(glow::TIME_ELAPSED, queries[issued.len()]) };
+        unsafe {
+            gl.begin_query(glow::TIME_ELAPSED, queries[issued.len()]);
+            if self.counting {
+                for (target, q) in STATISTICS.iter().zip(self.counts[self.slot][issued.len()]) {
+                    gl.begin_query(*target, q);
+                }
+            }
+        }
         issued.push(pass);
         self.open = true;
     }
 
     fn end(&mut self, gl: &Gl) {
         if self.open {
-            unsafe { gl.end_query(glow::TIME_ELAPSED) };
+            unsafe {
+                gl.end_query(glow::TIME_ELAPSED);
+                if self.counting {
+                    for target in STATISTICS {
+                        gl.end_query(target);
+                    }
+                }
+            }
             self.open = false;
         }
     }
@@ -212,7 +266,7 @@ pub struct Info {
     pub particle_steps: u64,
     pub particles: usize,
     /// Auto exposure's last peak and boost, while it runs.
-    pub ae: Option<(Option<f64>, f64)>,
+    pub ae: Option<crate::auto_exposure::Reading>,
     /// The command line's arguments, as typed.
     pub args: String,
     /// The graphics API, the driver and where the wave is built, as the panel's Graphics row says.
@@ -228,6 +282,13 @@ pub struct Info {
     pub audio: Option<Mood>,
     /// The disco ball, while it is out: how far down (0 to 1) and its spin, which the steamboat's sky shows too.
     pub disco: Option<(f32, f32)>,
+    /// The metering overlay's knobs this frame (metering.rs), while it is on.
+    pub metering: Option<crate::metering::Look>,
+    /// Whether AE runs the average meter, whose reading is a mean, not a peak.
+    pub ae_average: bool,
+    /// What the overlays keep clear of at the frame's left, top, right and bottom, in pixels: the taskbar, in
+    /// wallpaper mode, where the window covers the monitor but the desktop's work area does not.
+    pub inset: [f32; 4],
 }
 
 /// The process's CPU time against the wall clock's, sampled every half second, as a share of one core.
@@ -253,8 +314,9 @@ impl CpuLoad {
     }
 }
 
+/// The process's CPU time so far, user and kernel, in seconds; None where it is not read (other systems).
 #[cfg(windows)]
-fn process_cpu_seconds() -> Option<f64> {
+pub fn process_cpu_seconds() -> Option<f64> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -265,7 +327,7 @@ fn process_cpu_seconds() -> Option<f64> {
 }
 
 #[cfg(not(windows))]
-fn process_cpu_seconds() -> Option<f64> {
+pub fn process_cpu_seconds() -> Option<f64> {
     None
 }
 
@@ -291,7 +353,7 @@ pub struct Perf {
     pub level: u8,
     /// OpenGL's timer queries; under Vulkan, the times `deliver_gpu` handed over.
     gl: Option<(Arc<Gl>, GpuTimer)>,
-    delivered: Option<[f64; PASSES]>,
+    delivered: Option<([f64; PASSES], Option<Work>)>,
     mark: Instant,
     current: Sample,
     gpu_latest: Option<[f64; PASSES]>,
@@ -317,13 +379,14 @@ pub struct Perf {
 struct Recording {
     cpu: Vec<Sample>,
     gpu: Vec<[f64; PASSES]>,
+    work: Vec<Work>,
     since: Instant,
     cpu_seconds: Option<f64>,
 }
 
 impl Recording {
     fn new() -> Self {
-        Recording { cpu: Vec::new(), gpu: Vec::new(), since: Instant::now(), cpu_seconds: process_cpu_seconds() }
+        Recording { cpu: Vec::new(), gpu: Vec::new(), work: Vec::new(), since: Instant::now(), cpu_seconds: process_cpu_seconds() }
     }
 }
 
@@ -368,7 +431,35 @@ pub fn summary(report: &serde_json::Value) -> String {
         row(&format!("GPU {name}"), &report["gpu"][name]);
     }
     row("GPU total", &report["gpu_total"]);
+    // The work counted, a frame's mean, for the passes that did any.
+    if let Some(work) = report["gpu_work"].as_object().filter(|w| !w.is_empty()) {
+        out += &format!("\n{:<16}{:>14}{:>14}{:>14}{:>14}\n", "GPU work/frame", WORK_NAMES[0], WORK_NAMES[1], WORK_NAMES[2], WORK_NAMES[3]);
+        for name in PASS_NAMES.iter().chain(["total"].iter()) {
+            if let Some(w) = work.get(*name) {
+                let n = |k: &str| w[k].as_f64().unwrap_or(0.0);
+                out += &format!("{name:<16}{:>14.0}{:>14.0}{:>14.0}{:>14.0}\n", n(WORK_NAMES[0]), n(WORK_NAMES[1]), n(WORK_NAMES[2]), n(WORK_NAMES[3]));
+            }
+        }
+    }
     out
+}
+
+/// The work counted, as JSON: each pass's mean a frame of each count, for the passes that did any, and the total.
+fn work_report(work: &[Work]) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    if work.is_empty() {
+        return serde_json::Value::Object(out);
+    }
+    let frames = work.len() as f64;
+    let mean = |f: &dyn Fn(&Work) -> u64| work.iter().map(f).sum::<u64>() as f64 / frames;
+    let entry = |f: &dyn Fn(&Work, usize) -> u64| serde_json::Value::Object(WORK_NAMES.iter().enumerate().map(|(k, name)| (name.to_string(), serde_json::json!(mean(&|w| f(w, k))))).collect());
+    for (i, name) in PASS_NAMES.iter().enumerate() {
+        if work.iter().any(|w| w[i].iter().any(|n| *n > 0)) {
+            out.insert(name.to_string(), entry(&|w, k| w[i][k]));
+        }
+    }
+    out.insert("total".into(), entry(&|w, k| w.iter().map(|p| p[k]).sum()));
+    serde_json::Value::Object(out)
 }
 
 impl Perf {
@@ -378,7 +469,10 @@ impl Perf {
         ctx.set_visuals(egui::Visuals::dark());
         Perf {
             level,
-            gl: gl.map(|gl| (gl, GpuTimer::new())),
+            gl: gl.map(|gl| {
+                let timer = GpuTimer::new(&gl);
+                (gl, timer)
+            }),
             delivered: None,
             mark: Instant::now(),
             current: Sample::default(),
@@ -396,9 +490,10 @@ impl Perf {
         }
     }
 
-    /// Hands over the GPU's times for a frame, which the next `begin_frame` takes: Vulkan's timestamps.
-    pub fn deliver_gpu(&mut self, times: [f64; PASSES]) {
-        self.delivered = Some(times);
+    /// Hands over the GPU's times for a frame, which the next `begin_frame` takes: Vulkan's timestamps, and the work
+    /// its pipeline statistics counted, where the device counts.
+    pub fn deliver_gpu(&mut self, times: [f64; PASSES], work: Option<Work>) {
+        self.delivered = Some((times, work));
     }
 
     /// Starts or stops gathering what --report writes. While it gathers, the GPU is timed even with the overlay off.
@@ -442,6 +537,7 @@ impl Perf {
             "cpu_work": spread(r.cpu.iter().map(Sample::work).collect()),
             "gpu": gpu,
             "gpu_total": spread(r.gpu.iter().map(|g| g.iter().sum()).collect()),
+            "gpu_work": work_report(&r.work),
             // Each frame's interval, then its stages, in STAGE_NAMES' order: where a spike lands.
             "each_frame": r.cpu.iter().map(|s| {
                 let mut row = vec![s.interval];
@@ -460,10 +556,11 @@ impl Perf {
                 Some((gl, timer)) => timer.collect(gl),
                 None => self.delivered.take(),
             };
-            if let Some(times) = collected {
+            if let Some((times, work)) = collected {
                 self.gpu_latest = Some(times);
                 if let Some(r) = &mut self.recording {
                     r.gpu.push(times);
+                    r.work.extend(work);
                 }
             }
         } else {
@@ -565,16 +662,17 @@ impl Perf {
     /// Lays the overlay out over the frame, `size` in pixels, for the renderer to paint, which times it as the
     /// `Overlay` stage and pass: what the frame did since the last lap, gathering what the overlay shows, is charged to
     /// it too. Nothing while it is off.
-    pub fn overlay(&mut self, size: [u32; 2], pixels_per_point: f32, info: &Info) -> Option<Overlay> {
-        if self.level == 0 {
+    pub fn overlay(&mut self, size: [u32; 2], pixels_per_point: f32, info: &Info, meter: Option<&crate::metering::Metering>) -> Option<Overlay> {
+        if self.level == 0 && meter.is_none() {
             return None;
         }
         self.refresh_shown();
         if self.maru {
             self.boat.get_mut().update(info.audio.as_ref());
         }
-        // The frame's height in points at full size, and the size the overlay fits it at.
-        let room = size[1] as f32 / pixels_per_point;
+        // The frame's height in points at full size, less the taskbar's (Info::inset), and the size the overlay fits
+        // it at.
+        let room = (size[1] as f32 - info.inset[1] - info.inset[3]).max(1.0) / pixels_per_point;
         let fits = |zoom: f32, spare: f32| (self.tall + 2.0 * EDGE) * zoom * spare <= room;
         if self.tall > 0.0 {
             while self.zoom + 1 < ZOOMS.len() && !fits(ZOOMS[self.zoom], 1.0) {
@@ -599,7 +697,14 @@ impl Perf {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
         let ctx = self.ctx.clone();
         let mut tall = 0.0;
-        let output = ctx.run_pass(raw, |ctx| tall = self.ui(ctx, info));
+        let output = ctx.run_pass(raw, |ctx| {
+            if self.level > 0 {
+                tall = self.ui(ctx, info);
+            }
+            if let (Some(m), Some(look)) = (meter, &info.metering) {
+                m.ui(ctx, size[0] as f32 / ppp, size[1] as f32 / ppp, info.inset.map(|i| i / ppp), look);
+            }
+        });
         self.tall = tall;
         let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
         Some(Overlay { primitives, textures: output.textures_delta, pixels_per_point: output.pixels_per_point })
@@ -607,8 +712,13 @@ impl Perf {
 
     /// Lays the overlay out, returning its height, in points.
     fn ui(&self, ctx: &egui::Context, info: &Info) -> f32 {
-        let (anchor, offset) =
-            if info.right { (egui::Align2::RIGHT_TOP, [-EDGE, EDGE]) } else { (egui::Align2::LEFT_TOP, [EDGE, EDGE]) };
+        // The taskbar's share of the frame's edges kept clear (Info::inset), in points.
+        let inset = info.inset.map(|i| i / ctx.pixels_per_point());
+        let (anchor, offset) = if info.right {
+            (egui::Align2::RIGHT_TOP, [-EDGE - inset[2], EDGE + inset[1]])
+        } else {
+            (egui::Align2::LEFT_TOP, [EDGE + inset[0], EDGE + inset[1]])
+        };
         let s = &self.shown;
         egui::Area::new(egui::Id::unique("perf"))
             .anchor(anchor, offset)
@@ -729,7 +839,7 @@ impl Perf {
         row(ui, "frame", format!("{} x {} · {:4} particles", info.width, info.height, info.particles));
         row(ui, "steps", format!("wave {} · particles {}", info.wave_steps, info.particle_steps));
         let ae = match info.ae {
-            Some((peak, boost)) => format!("peak {} · exposure {boost:+.3}", peak.map_or("   -".to_string(), |p| format!("{p:4.2}"))),
+            Some(r) => format!("{} {} · exposure {:+.3} · long-term {:+.2}", if info.ae_average { "mean" } else { "peak" }, r.peak.map_or("   -".to_string(), |p| format!("{p:4.2}")), r.boost, r.slow),
             None => "off".to_string(),
         };
         row(ui, "AE", ae);
@@ -752,8 +862,9 @@ impl Perf {
         }
     }
 
-    /// The last frames, oldest at the left: each frame's interval as a bar, the CPU's work and the GPU's total as
-    /// lines, the overlay's own CPU time at the foot, and the frame period being aimed at.
+    /// The last frames, oldest at the left: each frame's interval as a bar, the settings window's CPU time as a solid
+    /// band at the foot, the CPU's work and the GPU's total as lines, the overlay's own CPU time at the foot, and the
+    /// frame period being aimed at.
     fn graph(&self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(HISTORY as f32, 90.0), egui::Sense::hover());
@@ -767,6 +878,15 @@ impl Perf {
         let x = |i: usize| rect.left() + (start + i) as f32 + 0.5;
         for (i, s) in self.history.iter().enumerate() {
             painter.line_segment([egui::pos2(x(i), rect.bottom()), egui::pos2(x(i), y(s.interval))], (1.0, GRAPH_COLOUR.gamma_multiply(0.6)));
+        }
+        // The settings window's cost, solid from the foot, under the lines.
+        if self.history.iter().any(|s| s.cpu[Stage::Window as usize] > 0.0) {
+            let mut band: Vec<egui::Pos2> = self.history.iter().enumerate().map(|(i, s)| egui::pos2(x(i), y(s.cpu[Stage::Window as usize]))).collect();
+            if let (Some(first), Some(last)) = (band.first().copied(), band.last().copied()) {
+                band.push(egui::pos2(last.x, rect.bottom()));
+                band.push(egui::pos2(first.x, rect.bottom()));
+                painter.add(egui::Shape::Path(egui::epaint::PathShape { points: band, closed: true, fill: WINDOW_COLOUR, stroke: egui::epaint::PathStroke::NONE }));
+            }
         }
         let line = |value: &dyn Fn(&Sample) -> Option<f64>, colour: Color32| {
             let points: Vec<egui::Pos2> =
@@ -788,6 +908,9 @@ impl Perf {
             ui.label(RichText::new("— CPU work").color(CPU_COLOUR).small());
             ui.label(RichText::new("— GPU").color(GPU_COLOUR).small());
             ui.label(RichText::new("— overlay").color(OVERLAY_COLOUR).small());
+            if self.history.iter().any(|s| s.cpu[Stage::Window as usize] > 0.0) {
+                ui.label(RichText::new("■ settings window").color(WINDOW_COLOUR).small());
+            }
         });
     }
 

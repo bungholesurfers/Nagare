@@ -28,17 +28,37 @@ fn post(name: &'static str, fs: &str) -> Source {
 // shows it at its bottom.
 const PRESENT_FS: &str = "#version 330 core
 uniform sampler2D uSrc;
+// How the frame leaves for the screen (hdr.rs): as it is; in linear scRGB, the display's encoding undone and the
+// paper white scaled to its nits over 80; or scaled in linear light and encoded again, a preview of an HDR display's
+// picture on an SDR one.
+uniform int uOutMode;
+uniform float uOutScale;
+vec4 toScreen(vec4 c) {
+  if (uOutMode == 0) return c;
+  vec3 l = pow(max(c.rgb, 0.0), vec3(2.2)) * uOutScale;
+  if (uOutMode == 1) return vec4(l, c.a);
+  return vec4(pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.2)), c.a);
+}
 in vec2 vUv;
 out vec4 oColor;
 void main() {
-  oColor = texture(uSrc, vec2(vUv.x, 1.0 - vUv.y));
+  oColor = toScreen(texture(uSrc, vec2(vUv.x, 1.0 - vUv.y)));
 }";
 
 pub fn wave() -> Source {
     Source { name: "wave", vs: spline::WAVE_VS.into(), fs: spline::WAVE_FS.into(), attributes: &["aPos", "aNormal", "aUv"] }
 }
+pub fn wave_lit() -> Source {
+    Source { name: "wave lit", vs: crate::wavelight::vs(), fs: crate::wavelight::fs(), attributes: &["aPos", "aNormal", "aUv"] }
+}
+pub fn wireframe() -> Source {
+    Source { name: "wireframe", vs: spline::WIRE_VS.into(), fs: spline::WIRE_FS.into(), attributes: &["aPos"] }
+}
 pub fn backdrop_console() -> Source {
     fullscreen("backdrop console", backdrop::CONSOLE_FS)
+}
+pub fn backdrop_console_tex() -> Source {
+    fullscreen("backdrop console, firmware", &backdrop::console_tex_fs())
 }
 pub fn backdrop_music() -> Source {
     fullscreen("backdrop music", backdrop::MUSIC_FS)
@@ -48,6 +68,14 @@ pub fn backdrop_copy() -> Source {
 }
 pub fn composite() -> Source {
     post("composite", postprocess::COMPOSITE_FS)
+}
+/// The composite with the wave as tinted glass, the light in the water, or both (postprocess.rs).
+pub fn composite_more(glass: bool, volume: bool) -> Source {
+    post("composite and more", &postprocess::composite_fs(glass, volume))
+}
+/// The sun's light in the water behind the wave (shafts.rs).
+pub fn shafts() -> Source {
+    fullscreen("shafts", &crate::shafts::fs())
 }
 pub fn grain_bake() -> Source {
     fullscreen("grain bake", postprocess::GRAIN_BAKE_FS)
@@ -74,10 +102,13 @@ pub fn bloom_up() -> Source {
     post("bloom up", postprocess::BLOOM_UP_FS)
 }
 pub fn ae_reduce() -> Source {
-    fullscreen("ae reduce", &auto_exposure::REDUCE_FS.replace("TONEMAPPERS", postprocess::TONEMAPPERS))
+    fullscreen("ae reduce", &auto_exposure::reduce_fs())
 }
 pub fn ae_control() -> Source {
     fullscreen("ae control", auto_exposure::CONTROL_FS)
+}
+pub fn ae_hist() -> Source {
+    Source { name: "ae histogram", vs: auto_exposure::HIST_VS.into(), fs: auto_exposure::HIST_FS.into(), attributes: &[] }
 }
 pub fn blur_down() -> Source {
     fullscreen("blur down", blur::DOWN_FS)
@@ -107,6 +138,22 @@ pub fn particles_glare() -> Source {
 pub fn present() -> Source {
     fullscreen("present", PRESENT_FS)
 }
+// The UI's layer - the panel, the overlays, the settings window - onto an scRGB frame (hdr.rs): egui drew it in the
+// display's encoding over nothing, so each texel is its colour times its alpha; it is unpremultiplied, decoded, scaled
+// to the paper white over 80 nits, and premultiplied again for the blend. It lies the screen's way up already.
+const UI_FS: &str = "#version 330 core
+in vec2 vUv;
+uniform sampler2D uSrc;
+uniform float uScale;
+out vec4 oColor;
+void main() {
+  vec4 c = texture(uSrc, vUv);
+  float a = max(c.a, 1e-5);
+  oColor = vec4(pow(max(c.rgb / a, 0.0), vec3(2.2)) * uScale * c.a, c.a);
+}";
+pub fn ui_composite() -> Source {
+    fullscreen("ui composite", UI_FS)
+}
 pub fn maru() -> Source {
     Source { name: "maru", vs: crate::maru::MARU_VS.into(), fs: crate::maru::MARU_FS.into(), attributes: &["aPos", "aNormal", "aView", "aColor"] }
 }
@@ -124,6 +171,33 @@ pub fn disco_gobo() -> Source {
 }
 pub fn disco_lit() -> Source {
     Source { name: "disco lit", vs: crate::disco::LIT_VS.into(), fs: crate::disco::LIT_FS.into(), attributes: &["aPos", "aNormal", "aUv"] }
+}
+pub fn sun_glint() -> Source {
+    Source { name: "sun glint", vs: crate::sunglint::full(crate::sunglint::GLINT_VS), fs: crate::sunglint::full(crate::sunglint::GLINT_FS), attributes: &["aPos", "aNormal", "aUv"] }
+}
+pub fn sun_stars() -> Source {
+    Source { name: "sun stars", vs: crate::sunglint::full(crate::sunglint::STAR_VS), fs: crate::sunglint::full(crate::sunglint::STAR_FS), attributes: &["aPos", "aNormal", "aView", "aColor"] }
+}
+pub fn sun_flakes() -> Source {
+    Source { name: "sun flakes", vs: crate::sunglint::full(crate::sunglint::FLAKE_VS), fs: crate::sunglint::full(crate::sunglint::FLAKE_FS), attributes: &["aPos", "aNormal", "aUv"] }
+}
+pub fn sun_glare_source() -> Source {
+    Source { name: "glare source", vs: crate::sunglint::full(crate::sunglint::GLINT_VS), fs: crate::sunglint::full(crate::sunglint::GLARE_SOURCE_FS), attributes: &["aPos", "aNormal", "aUv"] }
+}
+pub fn sun_glare_cut() -> Source {
+    fullscreen("glare cut", crate::sunglint::GLARE_CUT_FS)
+}
+pub fn sun_glare_cells() -> Source {
+    fullscreen("glare cells", crate::sunglint::GLARE_CELLS_FS)
+}
+pub fn sun_glare_streak() -> Source {
+    fullscreen("glare streak", crate::sunglint::GLARE_STREAK_FS)
+}
+pub fn sun_glare_add() -> Source {
+    fullscreen("glare add", &crate::sunglint::full(crate::sunglint::GLARE_ADD_FS))
+}
+pub fn maru_reflect() -> Source {
+    Source { name: "maru reflect", vs: crate::maru::REFLECT_VS.into(), fs: crate::maru::REFLECT_FS.into(), attributes: &["aPos", "aNormal", "aUv"] }
 }
 pub fn maru_down() -> Source {
     fullscreen("maru down", crate::maru::DOWN_FS)
@@ -143,6 +217,10 @@ pub fn all() -> Vec<(&'static str, String, String, &'static [&'static str])> {
         backdrop_music(),
         backdrop_copy(),
         composite(),
+        composite_more(true, false),
+        composite_more(false, true),
+        composite_more(true, true),
+        shafts(),
         grain_bake(),
         glare_source(),
         glare_copy(),
@@ -162,6 +240,15 @@ pub fn all() -> Vec<(&'static str, String, String, &'static [&'static str])> {
         maru_probe(),
         disco_ball(),
         disco_sprites(),
+        wave_lit(),
+        sun_glint(),
+        sun_stars(),
+        sun_flakes(),
+        sun_glare_source(),
+        sun_glare_cut(),
+        sun_glare_cells(),
+        sun_glare_streak(),
+        sun_glare_add(),
         fxaa(),
         particles_quads(),
         particles_glare(),

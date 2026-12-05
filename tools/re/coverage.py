@@ -30,7 +30,7 @@ Usage:
   coverage.py <module> <savestate> [more ...] --sites          every call site, with its target
   coverage.py <module> <savestate> [more ...] --unique <name>  call sites in that savestate and in no other
 
-Savestates are the `*.SAVESTAT.zst` files RPCS3 writes (Python 3.14's compression.zstd opens them),
+Savestates are the `*.SAVESTAT.zst` files RPCS3 writes (Python 3.14's compression.zstd opens them, or the zstandard package on an older Python),
 or their decompressed images.
 """
 import argparse
@@ -49,11 +49,21 @@ PAGE = 0x1000
 FRAME = re.compile(b'(?=\\x00\\x00\\x00\\x00[\\x20-\\x3f\\xd0-\\xdf]...........\\x00\\x00\\x00\\x00(....))', re.S)
 
 
+def unzstd(raw):
+    """Zstandard, by Python 3.14's own module, or the zstandard package on an older Python."""
+    try:
+        import compression.zstd
+        return compression.zstd.decompress(raw)
+    except ImportError:
+        import io
+        import zstandard
+        return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+
+
 def load_image(path):
     raw = path.read_bytes()
     if path.suffix == '.zst':
-        import compression.zstd
-        raw = compression.zstd.decompress(raw)
+        raw = unzstd(raw)
     return raw
 
 

@@ -50,7 +50,7 @@ impl Painter {
     }
 
     /// Draws what was prepared into `target`, over what it holds.
-    pub fn render(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    pub fn render(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
         let Some((primitives, screen)) = self.prepared.take() else { return };
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -66,7 +66,12 @@ impl Painter {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+            let mut pass = pass.forget_lifetime();
+            let counted = gpu.count_render(&mut pass);
+            self.renderer.render(&mut pass, &primitives, &screen);
+            if counted {
+                pass.end_pipeline_statistics_query();
+            }
         }
         for id in self.free.drain(..) {
             self.renderer.free_texture(&id);

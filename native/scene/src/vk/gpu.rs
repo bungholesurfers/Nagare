@@ -84,6 +84,10 @@ impl Blend {
 pub enum Vertex {
     Quad,
     Wave,
+    /// The wave's vertices drawn as a list of lines (the 4th Wall tab's wireframe).
+    WaveLines,
+    /// Points with no vertex buffer, each its place from its index (the average meter's histogram).
+    Points,
     Particles,
     /// Maru-chan's triangles (`maru.rs`): four vec4s a corner, a list rather than strips.
     Maru,
@@ -99,6 +103,8 @@ pub enum Geometry<'a> {
     InstancedIndirect { vertices: [&'a wgpu::Buffer; 2], indirect: &'a wgpu::Buffer },
     /// A list of triangles, `count` corners from `first`.
     List { vertices: &'a wgpu::Buffer, first: u32, count: u32 },
+    /// `count` points, with no vertex buffer.
+    Points { count: u32 },
 }
 
 /// A draw: into `target`, cleared first if asked, within `viewport` (x, y, width, height in pixels, from the image's
@@ -133,7 +139,7 @@ pub struct Program {
     pipeline_layout: wgpu::PipelineLayout,
     fields: Vec<Field>,
     block_size: usize,
-    textures: Vec<String>,
+    textures: Vec<(String, bool)>,
     vertex: Vertex,
     pipelines: RefCell<HashMap<PipelineKey, wgpu::RenderPipeline>>,
 }
@@ -215,6 +221,40 @@ struct Ring {
 
 const RING_BYTES: u64 = 1 << 20;
 
+/// Pipeline statistics (`--report`'s gpu_work): a query around every pass the GPU runs while a frame is timed,
+/// charged to the perf pass the timer has open - counts of the work done, vertices, primitives, fragments and compute
+/// invocations, which the clocks the GPU runs at cannot change, where its times can. Shared by `Gpu`, which opens and
+/// closes the queries in each pass, and `vk/mod.rs`'s timer, which says which pass is open and reads them back.
+pub struct Stats {
+    pub set: wgpu::QuerySet,
+    /// Where this frame's queries start in the set and how many it has begun, each one's pass, whether the frame is
+    /// counted, and the pass open.
+    pub base: u32,
+    pub used: u32,
+    pub charged: Vec<crate::perf::Pass>,
+    pub on: bool,
+    pub pass: Option<crate::perf::Pass>,
+}
+
+/// The most queries a frame begins, and what each counts, in the order its results come: four numbers a query.
+pub const STATS_PER_FRAME: u32 = 256;
+pub const STATS_TYPES: wgpu::PipelineStatisticsTypes = wgpu::PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS
+    .union(wgpu::PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT)
+    .union(wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS)
+    .union(wgpu::PipelineStatisticsTypes::COMPUTE_SHADER_INVOCATIONS);
+
+impl Stats {
+    /// The next query of a counted frame, charged to `charge` or else the pass open; none if the frame is not counted,
+    /// no pass is named or the frame's room is used up.
+    fn next(&mut self, charge: Option<crate::perf::Pass>) -> Option<(wgpu::QuerySet, u32)> {
+        let pass = charge.or(self.pass).filter(|_| self.on && self.used < STATS_PER_FRAME)?;
+        let i = self.base + self.used;
+        self.used += 1;
+        self.charged.push(pass);
+        Some((self.set.clone(), i))
+    }
+}
+
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -222,7 +262,11 @@ pub struct Gpu {
     samplers: RefCell<HashMap<Sampling, wgpu::Sampler>>,
     quad: wgpu::Buffer,
     blank: Tex,
+    /// A blank cube, for a `sampler3D` a draw leaves out.
+    blank_cube: Tex,
     ring: RefCell<Ring>,
+    /// The pipeline statistics' recorder, once the timer has made it (where the device can count).
+    pub stats: RefCell<Option<std::rc::Rc<RefCell<Stats>>>>,
     bind_groups: RefCell<HashMap<Vec<u64>, wgpu::BindGroup>>,
 }
 
@@ -247,6 +291,7 @@ impl Gpu {
         };
         // A texel of nothing, for a texture a draw leaves out, which GL reads as zero.
         let blank = make_texture(&device, &queue, 0, 1, 1, wgpu::TextureFormat::Rgba8Unorm, Sampling::NEAREST, Some(&[0, 0, 0, 0]));
+        let blank_cube = make_cube(&device, &queue, 1, 1, wgpu::TextureFormat::Rgba8Unorm, Sampling::NEAREST, Some(&[0, 0, 0, 0]));
         Gpu {
             device,
             queue,
@@ -254,7 +299,9 @@ impl Gpu {
             samplers: RefCell::new(HashMap::new()),
             quad,
             blank,
+            blank_cube,
             ring: RefCell::new(ring),
+            stats: RefCell::new(None),
             bind_groups: RefCell::new(HashMap::new()),
         }
     }
@@ -268,6 +315,11 @@ impl Gpu {
     /// A texture the programs read, and the passes may draw into, filled with `data` if given.
     pub fn texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, sampling: Sampling, data: Option<&[u8]>) -> Tex {
         make_texture(&self.device, &self.queue, self.id(), width, height, format, sampling, data)
+    }
+
+    /// A cube of texels, `side` to a side, which the programs read as a `sampler3D`: a lookup table.
+    pub fn cube(&self, side: u32, format: wgpu::TextureFormat, sampling: Sampling, data: Option<&[u8]>) -> Tex {
+        make_cube(&self.device, &self.queue, self.id(), side, format, sampling, data)
     }
 
     /// A render target as `gl_util::Target` makes them: half floats or 8 bits a channel, clamped to the edge. wgpu
@@ -339,14 +391,14 @@ impl Gpu {
                 count: None,
             });
         }
-        for i in 0..c.textures.len() {
+        for (i, (_, cube)) in c.textures.iter().enumerate() {
             let (t, s) = glsl::texture_binding(i);
             entries.push(wgpu::BindGroupLayoutEntry {
                 binding: t,
                 visibility,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
+                    view_dimension: if *cube { wgpu::TextureViewDimension::D3 } else { wgpu::TextureViewDimension::D2 },
                     multisampled: false,
                 },
                 count: None,
@@ -395,9 +447,10 @@ impl Gpu {
         let per_vertex = wgpu::VertexStepMode::Vertex;
         let buffers: Vec<wgpu::VertexBufferLayout> = match p.vertex {
             Vertex::Quad => vec![buffer(8, per_vertex, &corner[..])],
-            Vertex::Wave => vec![buffer(32, per_vertex, &mesh[..]), buffer(8, per_vertex, &uv[..])],
+            Vertex::Wave | Vertex::WaveLines => vec![buffer(32, per_vertex, &mesh[..]), buffer(8, per_vertex, &uv[..])],
             Vertex::Particles => vec![buffer(8, per_vertex, &corner[..]), buffer(32, wgpu::VertexStepMode::Instance, &particle[..])],
             Vertex::Maru => vec![buffer(64, per_vertex, &maru[..])],
+            Vertex::Points => vec![],
         };
         let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(p.name),
@@ -410,7 +463,12 @@ impl Gpu {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: blend.state(), write_mask: mask })],
             }),
             primitive: wgpu::PrimitiveState {
-                topology: if p.vertex == Vertex::Maru { wgpu::PrimitiveTopology::TriangleList } else { wgpu::PrimitiveTopology::TriangleStrip },
+                topology: match p.vertex {
+                    Vertex::Maru => wgpu::PrimitiveTopology::TriangleList,
+                    Vertex::WaveLines => wgpu::PrimitiveTopology::LineList,
+                    Vertex::Points => wgpu::PrimitiveTopology::PointList,
+                    _ => wgpu::PrimitiveTopology::TriangleStrip,
+                },
                 strip_index_format: (p.vertex == Vertex::Wave).then_some(wgpu::IndexFormat::Uint16),
                 ..Default::default()
             },
@@ -429,7 +487,10 @@ impl Gpu {
         let chosen: Vec<&Tex> = p
             .textures
             .iter()
-            .map(|name| textures.iter().find(|(n, _)| n == name).map_or(&self.blank, |(_, t)| *t))
+            .map(|(name, cube)| {
+                let blank = if *cube { &self.blank_cube } else { &self.blank };
+                textures.iter().find(|(n, _)| n == name).map_or(blank, |(_, t)| *t)
+            })
             .collect();
         let ring = self.ring.borrow();
         let mut key = vec![p.id, ring.generation];
@@ -478,6 +539,19 @@ impl Gpu {
         }
     }
 
+    /// Opens a pipeline statistics query in `pass`, if the frame is counted; whether it did, for `count_end`.
+    pub fn count_render(&self, pass: &mut wgpu::RenderPass) -> bool {
+        let next = self.stats.borrow().as_ref().and_then(|s| s.borrow_mut().next(None));
+        next.map(|(set, i)| pass.begin_pipeline_statistics_query(&set, i)).is_some()
+    }
+
+    /// The same in a compute pass, charged to `charge`: compute may run in commands of its own, outside the frame's
+    /// passes.
+    pub fn count_compute(&self, pass: &mut wgpu::ComputePass, charge: crate::perf::Pass) -> bool {
+        let next = self.stats.borrow().as_ref().and_then(|s| s.borrow_mut().next(Some(charge)));
+        next.map(|(set, i)| pass.begin_pipeline_statistics_query(&set, i)).is_some()
+    }
+
     /// Records a draw of `p` with `params` into `encoder`.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, p: &Program, params: &Params, d: &Draw) {
         debug_assert!(std::ptr::eq(params.program, p));
@@ -501,6 +575,7 @@ impl Gpu {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        let counted = self.count_render(&mut pass);
         if let Some([x, y, w, h]) = d.viewport {
             pass.set_viewport(x, y, w, h, 0.0, 1.0);
         }
@@ -531,6 +606,12 @@ impl Gpu {
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.draw(*first..*first + *count, 0..1);
             }
+            Geometry::Points { count } => {
+                pass.draw(0..*count, 0..1);
+            }
+        }
+        if counted {
+            pass.end_pipeline_statistics_query();
         }
     }
 
@@ -559,8 +640,29 @@ fn write_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, heigh
         wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         data,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * bytes), rows_per_image: Some(height) },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        wgpu::Extent3d { width, height, depth_or_array_layers: texture.depth_or_array_layers() },
     );
+}
+
+/// A 3D texture, `side` to a side, which the programs read; `Tex::width` and `height` are the side.
+fn make_cube(device: &wgpu::Device, queue: &wgpu::Queue, id: u64, side: u32, format: wgpu::TextureFormat, sampling: Sampling, data: Option<&[u8]>) -> Tex {
+    let side = side.max(1);
+    let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: side };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    if let Some(data) = data {
+        write_texture(queue, &texture, side, side, format, data);
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Tex { id, texture, view, width: side, height: side, format, sampling }
 }
 
 #[allow(clippy::too_many_arguments)]

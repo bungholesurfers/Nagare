@@ -99,7 +99,8 @@ pub struct Converted {
     pub fs: String,
     pub fields: Vec<Field>,
     pub block_size: usize,
-    pub textures: Vec<String>,
+    /// Each texture's name and whether it is a cube (a `sampler3D`) rather than an image.
+    pub textures: Vec<(String, bool)>,
 }
 
 /// The binding of texture `i`, and of its sampler.
@@ -150,7 +151,7 @@ fn declaration(line: &str) -> Option<Decl> {
 /// `attributes` gives (the GL program's `bind_attrib_location`), or as their own layouts say.
 pub fn convert(vs: &str, fs: &str, attributes: &[&str]) -> Result<Converted, String> {
     let mut fields: Vec<(String, Ty, usize)> = Vec::new();
-    let mut textures: Vec<String> = Vec::new();
+    let mut textures: Vec<(String, bool)> = Vec::new();
     let mut varyings: Vec<String> = Vec::new();
     let mut bodies = [String::new(), String::new()];
     let mut declared = [String::new(), String::new()];
@@ -167,9 +168,9 @@ pub fn convert(vs: &str, fs: &str, attributes: &[&str]) -> Result<Converted, Str
                 continue;
             };
             match d.storage.as_str() {
-                "uniform" if d.ty == "sampler2D" => {
-                    if !textures.contains(&d.name) {
-                        textures.push(d.name);
+                "uniform" if d.ty == "sampler2D" || d.ty == "sampler3D" => {
+                    if !textures.iter().any(|(n, _)| *n == d.name) {
+                        textures.push((d.name, d.ty == "sampler3D"));
                     }
                 }
                 "uniform" => {
@@ -234,11 +235,12 @@ pub fn convert(vs: &str, fs: &str, attributes: &[&str]) -> Result<Converted, Str
             header += &format!("#define {0} ({0}_b != 0)\n", f.name);
         }
     }
-    for (i, t) in textures.iter().enumerate() {
+    for (i, (t, cube)) in textures.iter().enumerate() {
         let (tb, sb) = texture_binding(i);
-        header += &format!("layout(set = 0, binding = {tb}) uniform texture2D {t}_t;\n");
+        let d = if *cube { "3D" } else { "2D" };
+        header += &format!("layout(set = 0, binding = {tb}) uniform texture{d} {t}_t;\n");
         header += &format!("layout(set = 0, binding = {sb}) uniform sampler {t}_s;\n");
-        header += &format!("#define {t} sampler2D({t}_t, {t}_s)\n");
+        header += &format!("#define {t} sampler{d}({t}_t, {t}_s)\n");
     }
 
     let vertex_body = rename_main(&bodies[0])?

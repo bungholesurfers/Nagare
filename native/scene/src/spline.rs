@@ -5,11 +5,12 @@
 use glow::HasContext;
 
 use crate::backdrop::{Backdrop, Moment};
-use crate::gl_util::{as_bytes, link, texture, Gl};
+use crate::gl_util::{as_bytes, link, texture, Gl, Program};
 use crate::perf::Pass;
 use crate::postprocess::PostProcess;
 use crate::settings::{NativeSettings, WaveSettings};
 use crate::wave::{self, Wave};
+use crate::wavelight::{self, WaveLight};
 
 // The wave's three textures, generated here (and by `vk/` too): _Stripes and _Encode as the scene's lines renderer makes them at
 // start-up, both in the PPU's single precision and every capture's to the byte; _FresLUT from a fit, its file being
@@ -95,6 +96,8 @@ uniform float uMipmapBias;
 uniform float uBrightness;
 uniform float uFresnel;
 uniform vec2 uDolly;     // the native app's poke: the eye moved forward, as clip space takes it (z, w)
+uniform mat4 uFourthWall; // the 4th Wall tab's camera over the console's (fourth_wall.rs), while uFourthWallOn
+uniform bool uFourthWallOn;
 out vec2 vCoord;
 out vec4 vParams;
 void main() {
@@ -104,7 +107,26 @@ void main() {
   float m = abs(dot(e, aNormal.xyz)) * invLen * uMipmapBias;
   vCoord = vec2(aUv.x, m);
   vParams = vec4(uFresnel * m, uBrightness * m, abs(dot(e, n)) * m, aUv.y);
-  gl_Position = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  vec4 pos = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  gl_Position = uFourthWallOn ? uFourthWall * pos : pos;
+}";
+
+// The wireframe (fourth_wall.rs): the mesh's lines through the same camera, in one colour.
+pub const WIRE_VS: &str = "#version 330 core
+in vec4 aPos;
+uniform vec2 uDolly;
+uniform mat4 uFourthWall;
+uniform bool uFourthWallOn;
+void main() {
+  vec4 pos = vec4(aPos.xy, aPos.z + uDolly.x, aPos.w - uDolly.y);
+  gl_Position = uFourthWallOn ? uFourthWall * pos : pos;
+}";
+
+pub const WIRE_FS: &str = "#version 330 core
+uniform vec4 uColour;
+out vec4 oColor;
+void main() {
+  oColor = uColour;
 }";
 
 pub const WAVE_FS: &str = "#version 330 core
@@ -130,6 +152,20 @@ void main() {
 /// The console's index buffer restarts its strips with 0xffff, which desktop GL only takes as a fixed index from 4.3
 /// on. Each restart becomes the strip's last index and the next one's first, repeated: degenerate triangles, which
 /// draw nothing, and with no culling their winding does not matter.
+/// Sets a wave program's 4th Wall camera: the matrix over the console's camera drawn forward by `dolly`, and
+/// whether to apply it (fourth_wall.rs).
+pub fn set_fourth_wall(gl: &Gl, matrix: Option<&glow::UniformLocation>, on: Option<&glow::UniformLocation>, view: Option<&crate::fourth_wall::View>, aspect: f64, dolly: f64) {
+    unsafe {
+        match view {
+            Some(v) => {
+                gl.uniform_matrix_4_f32_slice(matrix, false, &v.clip_matrix(aspect, dolly));
+                gl.uniform_1_i32(on, 1);
+            }
+            None => gl.uniform_1_i32(on, 0),
+        }
+    }
+}
+
 pub fn stitch(indices: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(indices.len() + indices.len() / 8);
     let mut restart = false;
@@ -157,19 +193,60 @@ struct WaveUniforms {
     spacing: Option<glow::UniformLocation>,
     thinness: Option<glow::UniformLocation>,
     dolly: Option<glow::UniformLocation>,
+    fourth_wall: Option<glow::UniformLocation>,
+    fourth_wall_on: Option<glow::UniformLocation>,
+}
+
+/// The wireframe's program and uniforms, and its lines over the wave's vertices: the grid's edges, then the diagonals.
+struct Wire {
+    program: glow::Program,
+    dolly: Option<glow::UniformLocation>,
+    fourth_wall: Option<glow::UniformLocation>,
+    fourth_wall_on: Option<glow::UniformLocation>,
+    colour: Option<glow::UniformLocation>,
+    lines: glow::Buffer,
+    /// The step the lines were made for, and how many indices the grid's take, and all of them.
+    step: usize,
+    grid: i32,
+    all: i32,
+}
+
+impl Wire {
+    /// Makes the lines again for `step`, if it changed. Leaves the array buffer unbound.
+    fn remake(&mut self, gl: &Gl, step: usize) {
+        if self.step == step {
+            return;
+        }
+        let (edges, grid) = crate::fourth_wall::wave_edges(step);
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.lines));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&edges), glow::STATIC_DRAW);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        self.step = step;
+        self.grid = grid as i32;
+        self.all = edges.len() as i32;
+    }
 }
 
 pub struct SplineLayer {
     program: glow::Program,
     u: WaveUniforms,
+    /// The lit program (wavelight.rs): the console's with the app's lights as gain on its light, made when first one
+    /// shines.
+    lit: Option<Program>,
     vao: glow::VertexArray,
     mesh_buf: glow::Buffer,
+    index_buf: glow::Buffer,
     index_count: i32,
+    wire: Wire,
     stripes: glow::Texture,
     fres_lut: glow::Texture,
     encode: glow::Texture,
     backdrop: Backdrop,
     post: PostProcess,
+    /// Whether the wave is drawn: not into another monitor's window (extra.rs), which shows the backdrop alone.
+    pub wave_shown: bool,
 }
 
 impl SplineLayer {
@@ -196,6 +273,21 @@ impl SplineLayer {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buf));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes(&indices), glow::STATIC_DRAW);
             gl.bind_vertex_array(None);
+            // The wireframe's lines, made on the first draw for its step and uploaded through the array target: bound
+            // as the element array only while drawn.
+            let lines = gl.create_buffer().unwrap();
+            let wire_program = link(gl, WIRE_VS, WIRE_FS, &["aPos"]);
+            let wire = Wire {
+                program: wire_program,
+                dolly: gl.get_uniform_location(wire_program, "uDolly"),
+                fourth_wall: gl.get_uniform_location(wire_program, "uFourthWall"),
+                fourth_wall_on: gl.get_uniform_location(wire_program, "uFourthWallOn"),
+                colour: gl.get_uniform_location(wire_program, "uColour"),
+                lines,
+                step: 0,
+                grid: 0,
+                all: 0,
+            };
 
             let stripes = texture(gl, STRIPES_W as i32, 4, glow::R8, glow::RED, glow::UNSIGNED_BYTE, glow::LINEAR, glow::REPEAT, glow::CLAMP_TO_EDGE, Some(&stripe_texels()));
             let fres_lut = texture(gl, 512, 1, glow::RG8, glow::RG, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE, glow::CLAMP_TO_EDGE, Some(&fresnel_texels()));
@@ -213,26 +305,35 @@ impl SplineLayer {
                 spacing: loc("uSpacing"),
                 thinness: loc("uThinness"),
                 dolly: loc("uDolly"),
+                fourth_wall: loc("uFourthWall"),
+                fourth_wall_on: loc("uFourthWallOn"),
             };
 
             SplineLayer {
                 program,
                 u,
+                lit: None,
                 vao,
                 mesh_buf,
+                index_buf,
                 index_count: indices.len() as i32,
+                wire,
                 stripes,
                 fres_lut,
                 encode,
                 backdrop: Backdrop::new(gl),
                 post: PostProcess::new(gl),
+                wave_shown: true,
             }
         }
     }
 
     /// Draws `wave`, which `sim.rs` built on the CPU, under the renderer's `fade`. `moment` is the moment the scene
     /// last handed the backdrop, `gamma` the scene's _Gamma, which the tone curve is drawn times, and `native` the
-    /// app's own settings: auto exposure and the glare's mode.
+    /// app's own settings: auto exposure and the glare's mode. `light` is the app's lights on the wave drawn through
+    /// its own shading (wavelight.rs) - none, and the console's program draws it - and `gobo` the disco ball's
+    /// pattern for them, baked before. `under` draws the app's own light under the camera's exposure
+    /// (postprocess.rs).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -246,6 +347,10 @@ impl SplineLayer {
         moment: &Moment,
         gamma: f64,
         native: &NativeSettings,
+        hdr: Option<&crate::hdr::Hdr>,
+        light: &WaveLight,
+        gobo: Option<glow::Texture>,
+        under: Option<crate::postprocess::Under>,
         mark: &mut dyn FnMut(Pass),
     ) {
         if width == 0 || height == 0 {
@@ -264,8 +369,15 @@ impl SplineLayer {
         // Once a sub-frame, each with its eye and its brightness; more than one add up in a float buffer, which the
         // composite averages.
         let subframes = crate::wave::subframes();
+        let aspect = width as f64 / height as f64;
+        let view = crate::fourth_wall::view(native, aspect);
         mark(Pass::Wave);
-        self.post.begin_wave(gl, width, height, subframes.len());
+        let lit = self.wave_shown && light.any();
+        self.post.begin_wave(gl, width, height, subframes.len(), lit && light.glass.is_some());
+        if lit {
+            self.draw_lit(gl, wave, settings, light, gobo, &subframes, view.as_ref(), aspect);
+        }
+        if self.wave_shown && !lit {
         unsafe {
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
@@ -286,14 +398,88 @@ impl SplineLayer {
                 gl.uniform_1_f32(self.u.brightness.as_ref(), (settings.brightness * gain) as f32);
                 let [z, w] = crate::wave::dolly_clip(dolly);
                 gl.uniform_2_f32(self.u.dolly.as_ref(), z, w);
+                set_fourth_wall(gl, self.u.fourth_wall.as_ref(), self.u.fourth_wall_on.as_ref(), view.as_ref(), aspect, dolly);
                 gl.draw_elements(glow::TRIANGLE_STRIP, self.index_count, glow::UNSIGNED_SHORT, 0);
             }
             gl.bind_vertex_array(None);
         }
+        }
         self.post.end_wave(gl);
 
         // The composite, the tone curve and the glare, into the window.
-        self.post.present(gl, settings, width, height, fade, gamma, native, dt_sec, mark);
+        let glass = if lit { light.glass_uniform() } else { [[0.0; 4]; 2] };
+        self.post.present(gl, settings, width, height, fade, gamma, native, dt_sec, hdr, glass, light.shafts.as_ref(), under, mark);
+    }
+
+    /// The wave through the lit program (wavelight.rs): the console's draw, with the app's lights as gain on its
+    /// light. The program is made on its first use.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_lit(&mut self, gl: &Gl, wave: &Wave, settings: &WaveSettings, light: &WaveLight, gobo: Option<glow::Texture>, subframes: &[(f64, f64)], view: Option<&crate::fourth_wall::View>, aspect: f64) {
+        let p = self.lit.get_or_insert_with(|| Program::new(gl, &wavelight::vs(), &wavelight::fs(), &["aPos", "aNormal", "aUv"], wavelight::UNIFORMS));
+        unsafe {
+            gl.use_program(Some(p.prog));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_buf));
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, as_bytes(&wave.mesh));
+            for (unit, name, tex) in [(0, "uStripes", self.stripes), (1, "uFresLut", self.fres_lut), (2, "uEncode", self.encode), (3, "uGobo", gobo.unwrap_or(self.encode))] {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.uniform_1_i32(p.u(name), unit as i32);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_f32(p.u("uMipmapBias"), settings.mipmap_bias as f32);
+            gl.uniform_1_f32(p.u("uFresnel"), settings.fresnel as f32);
+            gl.uniform_1_f32(p.u("uSpacing"), settings.spacing as f32);
+            gl.uniform_1_f32(p.u("uThinness"), settings.thinness as f32);
+            crate::disco::set(gl, p, &light.uniforms());
+            for &(dolly, gain) in subframes {
+                gl.uniform_1_f32(p.u("uBrightness"), (settings.brightness * gain) as f32);
+                let [z, w] = crate::wave::dolly_clip(dolly);
+                gl.uniform_2_f32(p.u("uDolly"), z, w);
+                set_fourth_wall(gl, p.u("uFourthWall"), p.u("uFourthWallOn"), view, aspect, dolly);
+                gl.draw_elements(glow::TRIANGLE_STRIP, self.index_count, glow::UNSIGNED_SHORT, 0);
+            }
+            gl.bind_vertex_array(None);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
+        }
+    }
+
+    /// The 4th Wall tab's wireframe (fourth_wall.rs): the mesh's lines through the tab's camera, over the window as
+    /// drawn so far, or on their own over black. Leaves the strips' indices bound again, as the disco ball's lit wave
+    /// counts on.
+    pub fn draw_wireframe(&mut self, gl: &Gl, native: &NativeSettings, width: i32, height: i32) {
+        let Some(wire) = crate::fourth_wall::wireframe(native) else { return };
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.wire.remake(gl, wire.step);
+        let aspect = width as f64 / height as f64;
+        let view = crate::fourth_wall::view(native, aspect);
+        let dolly = crate::wave::subframes().last().map_or(0.0, |s| s.0);
+        let w = &self.wire;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, width, height);
+            if wire.solo {
+                gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            gl.use_program(Some(w.program));
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(w.lines));
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            let [z, dw] = crate::wave::dolly_clip(dolly);
+            gl.uniform_2_f32(w.dolly.as_ref(), z, dw);
+            set_fourth_wall(gl, w.fourth_wall.as_ref(), w.fourth_wall_on.as_ref(), view.as_ref(), aspect, dolly);
+            gl.uniform_4_f32_slice(w.colour.as_ref(), &wire.colour);
+            gl.draw_elements(glow::LINES, if wire.diagonals { w.all } else { w.grid }, glow::UNSIGNED_SHORT, 0);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.index_buf));
+            gl.bind_vertex_array(None);
+            gl.disable(glow::BLEND);
+        }
     }
 
     /// Shows the backdrop's first moment at once: this renderer takes over from another.
@@ -318,12 +504,21 @@ impl SplineLayer {
 
     /// The app's auto exposure: its last peak, if it has one, and what it adds to the exposure, read back from the GPU
     /// at most twice a second.
-    pub fn auto_exposure(&mut self, gl: &Gl) -> (Option<f64>, f64) {
+    pub fn auto_exposure(&mut self, gl: &Gl) -> crate::auto_exposure::Reading {
         self.post.ae.readout(gl)
     }
 
     /// Starts AE again from nothing on the next frame.
     pub fn reset_ae(&mut self) {
         self.post.ae.fresh = true;
+    }
+
+    /// Whether the metering overlay wants AE's stages read back (metering.rs), and the last snapshot of them.
+    pub fn set_metering(&mut self, on: bool) {
+        self.post.ae.metering = on;
+    }
+
+    pub fn take_snapshot(&mut self) -> Option<crate::metering::Snapshot> {
+        self.post.ae.take_snapshot()
     }
 }

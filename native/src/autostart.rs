@@ -6,7 +6,9 @@
 //!
 //! It is the user's own `Run` value, `Nagare`, under HKCU, which needs no administrator. Task Manager's Startup apps
 //! and Settings > Apps > Startup can turn it off without removing it, by a `StartupApproved\Run` value whose first byte
-//! is odd; that counts as off here, and turning it on here clears it. Windows only.
+//! is odd; that counts as off here, and turning it on here clears it. The command it runs is this exe with
+//! `--startup`, by which the app knows that Windows started it (the boot sound can go by that, boot_sound.rs); an
+//! entry written before that flag is given it as the app next starts (`refresh`). Windows only.
 
 /// What the panel shows of it.
 #[derive(Clone, Debug, Default)]
@@ -119,6 +121,31 @@ mod imp {
         State { installed: installed(), on: on(), error: String::new() }
     }
 
+    /// The command the `Run` value holds for this exe.
+    fn command(exe: &std::path::Path) -> String {
+        format!("\"{}\" {}", exe.display(), crate::boot_sound::STARTUP)
+    }
+
+    /// Gives an entry that starts this exe without the flag the flag: one written by an earlier version, or by its
+    /// installer. Nothing is written unless the entry is there, is this exe's, and lacks it.
+    pub fn refresh() {
+        let Some(exe) = exe() else { return };
+        let wanted = command(&exe);
+        let stale = string(HKEY_CURRENT_USER, RUN, NAME).is_some_and(|c| {
+            let path = match c.strip_prefix('"') {
+                Some(rest) => rest.split('"').next().unwrap_or_default().to_string(),
+                None => c.split_whitespace().next().unwrap_or_default().to_string(),
+            };
+            folder(&path) == folder(&exe.to_string_lossy()) && c.trim() != wanted
+        });
+        if stale {
+            let command = wide(&wanted);
+            unsafe {
+                RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(NAME).as_ptr(), REG_SZ, command.as_ptr().cast(), (command.len() * 2) as u32);
+            }
+        }
+    }
+
     /// Starts this exe at sign-in, or stops starting it.
     pub fn set(start: bool) -> Result<(), String> {
         unsafe {
@@ -129,7 +156,7 @@ mod imp {
                 return if r == ERROR_SUCCESS || r == 2 { Ok(()) } else { Err(format!("could not remove the entry (error {r})")) };
             }
             let exe = exe().ok_or("the app's own path is unknown")?;
-            let command = wide(&format!("\"{}\"", exe.display()));
+            let command = wide(&command(&exe));
             let r = RegSetKeyValueW(HKEY_CURRENT_USER, wide(RUN).as_ptr(), wide(NAME).as_ptr(), REG_SZ, command.as_ptr().cast(), (command.len() * 2) as u32);
             if r == ERROR_SUCCESS { Ok(()) } else { Err(format!("could not write the entry (error {r})")) }
         }
@@ -147,6 +174,8 @@ mod imp {
     pub fn set(_start: bool) -> Result<(), String> {
         Err("Windows only".into())
     }
+
+    pub fn refresh() {}
 }
 
-pub use imp::{set, state};
+pub use imp::{refresh, set, state};

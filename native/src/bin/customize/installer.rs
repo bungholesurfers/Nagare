@@ -276,7 +276,7 @@ pub fn take_shots(t: &Theme, dir: &Path, tall: bool, wide: bool) -> Result<Strin
             format!("supersample={}", t.supersample),
             format!("sharpen={}", t.sharpen as u8),
             format!("maruAt={}", maru.map_or(-1.0, |x| x.clamp(0.0, 1.0))),
-            format!("maruSizePx={}", t.maru_size.round()),
+            format!("maruSize={:.3}", t.maru_size.round() / h as f32 * 100.0),
         ];
         sets.extend(t.more.split_whitespace().map(str::to_string));
         let mut command = std::process::Command::new(&exe);

@@ -248,9 +248,13 @@ impl WaveGpu {
         gpu.queue.write_buffer(&self.received, 0, as_bytes(&f.received));
         for (pipeline, threads) in [(&self.deform, N * N), (&self.surface, wave::VERTICES)] {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("wave surface"), timestamp_writes: None });
+            let counted = gpu.count_compute(&mut pass, crate::perf::Pass::Spline);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.group, &[]);
             pass.dispatch_workgroups(threads.div_ceil(64) as u32, 1, 1);
+            if counted {
+                pass.end_pipeline_statistics_query();
+            }
         }
     }
 

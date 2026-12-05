@@ -91,7 +91,8 @@ fn main() {
         }
         log(&format!("process {pid} crashed ({code:#x}); starting it again"));
         std::thread::sleep(RESTART_DELAY);
-        match std::process::Command::new(&exe).args(&app_args).spawn() {
+        // Started again, which is no boot: the app plays no boot sound (boot_sound.rs's flag).
+        match std::process::Command::new(&exe).args(&app_args).arg("--restarted").spawn() {
             Ok(child) => {
                 pid = child.id();
                 log(&format!("started again as process {pid}"));

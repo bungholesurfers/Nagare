@@ -24,7 +24,7 @@ Usage:
   savestate.py <savestate> read <address> [bytes]   memory at an address, as words
   savestate.py <savestate> module <prx>             where the PRX's code and data are loaded
 
-Savestates are the `*.SAVESTAT.zst` files RPCS3 writes (Python 3.14's compression.zstd opens them), or their
+Savestates are the `*.SAVESTAT.zst` files RPCS3 writes (Python 3.14's compression.zstd opens them, or the zstandard package on an older Python), or their
 decompressed images.
 """
 import argparse
@@ -37,11 +37,21 @@ STACK_GUARDED = 0x10  # vm::stack_guarded
 LINE = 128
 
 
+def unzstd(raw):
+    """Zstandard, by Python 3.14's own module, or the zstandard package on an older Python."""
+    try:
+        import compression.zstd
+        return compression.zstd.decompress(raw)
+    except ImportError:
+        import io
+        import zstandard
+        return zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read()
+
+
 def load_image(path):
     raw = Path(path).read_bytes()
     if str(path).endswith('.zst'):
-        import compression.zstd
-        raw = compression.zstd.decompress(raw)
+        raw = unzstd(raw)
     return raw
 
 

@@ -79,6 +79,21 @@ impl<T> std::ops::DerefMut for Later<T> {
 // The XMB's own pool, read out of a savestate, holds 2049 particles and runs with only a handful free.
 pub const POOL: usize = 2049;
 
+/// The most simulation steps a frame may run, if more than the simulations' own MAX_STEPS_PER_FRAME (`set_frame_steps`).
+static FRAME_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets a frame run up to `steps` simulation steps, where the simulations' own limit is less: for a frame rate held so
+/// low on purpose (the software renderer's caps) that the scene would otherwise play slower than the clock. 0: their
+/// own limit alone.
+pub fn set_frame_steps(steps: f64) {
+    FRAME_STEPS.store(steps.max(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The most steps a frame may run, given the simulation's own limit.
+pub(crate) fn frame_steps(own: f64) -> f64 {
+    own.max(f64::from_bits(FRAME_STEPS.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 pub struct Sim {
     pub wave: Wave,
     /// The aspect the wave was last projected with, which the emitter undoes.

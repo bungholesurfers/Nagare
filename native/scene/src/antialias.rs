@@ -30,6 +30,17 @@ out vec4 oColor;
 uniform sampler2D uSrc;
 uniform vec2 uTexel;
 uniform float uFlip;
+// How the frame leaves for the screen (hdr.rs): as it is; in linear scRGB, the display's encoding undone and the
+// paper white scaled to its nits over 80; or scaled in linear light and encoded again, a preview of an HDR display's
+// picture on an SDR one.
+uniform int uOutMode;
+uniform float uOutScale;
+vec4 toScreen(vec4 c) {
+  if (uOutMode == 0) return c;
+  vec3 l = pow(max(c.rgb, 0.0), vec3(2.2)) * uOutScale;
+  if (uOutMode == 1) return vec4(l, c.a);
+  return vec4(pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.2)), c.a);
+}
 uniform float uSteps;
 uniform float uSubpix;
 float luma(vec3 c) {
@@ -49,7 +60,7 @@ void main() {
   float range = hi - lo;
   // No edge worth the work: the pixel as it is.
   if (range < max(0.0312, hi * 0.125)) {
-    oColor = centre;
+    oColor = toScreen(centre);
     return;
   }
   float nw = luma(textureLod(uSrc, uv + vec2(-t.x, -t.y), 0.0).rgb);
@@ -111,7 +122,7 @@ void main() {
   bool right = ((nearer1 ? d1 : d2) < 0.0) != (m < local);
   float offset = max(right ? 0.5 - nearest / (far1 + far2) : 0.0, sub);
   vec2 at = uv + (horizontal ? vec2(0.0, offset * across) : vec2(offset * across, 0.0));
-  oColor = vec4(textureLod(uSrc, at, 0.0).rgb, centre.a);
+  oColor = toScreen(vec4(textureLod(uSrc, at, 0.0).rgb, centre.a));
 }";
 
 /// FXAA's search and sub-pixel blend, as `antiAlias` picks them; None while it is off.

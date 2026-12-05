@@ -1,17 +1,17 @@
 //! The particles under Vulkan, as `particles.rs` draws them under OpenGL: the two passes with the same programs and
 //! uniforms, added onto the canvas.
 
-use crate::particles::{iridescent_texels, mvp, IRIDESCENT_SIZE};
+use crate::particles::{iridescent_image, IRIDESCENT_SIZE};
 use crate::particles_sim::{self as sim, System, OUT_STRIDE};
 use crate::settings::ParticleSettings;
 use crate::vk::gpu::{as_bytes, Blend, Draw, Geometry, Gpu, Params, Program, Sampling, Tex, Vertex};
 use crate::vk::programs;
-use crate::wave::CAMERA;
 
 pub struct Particles {
     passes: [Program; 2],
     iridescent: Tex,
     palette: Vec<u32>,
+    firmware: u64,
     corners: wgpu::Buffer,
     instances: wgpu::Buffer,
 }
@@ -24,6 +24,7 @@ impl Particles {
             passes: [gpu.program(programs::particles_quads(), Vertex::Particles), gpu.program(programs::particles_glare(), Vertex::Particles)],
             iridescent: gpu.texture(size, size, wgpu::TextureFormat::Rgba8Unorm, Sampling::LINEAR, None),
             palette: Vec::new(),
+            firmware: u64::MAX,
             corners: gpu.buffer("corners", as_bytes(&[0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]), U::VERTEX),
             instances: gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("particles"),
@@ -36,12 +37,11 @@ impl Particles {
 
     /// `particles.rs`'s uniforms.
     #[allow(clippy::too_many_arguments)]
-    fn set_uniforms(p: &mut Params, s: &ParticleSettings, colour: f64, mvp: &[f32; 16], model_view: &[f32; 16], gamma: f64, dolly: f64) {
-        let eye = crate::wave::view_eye(dolly).map(|v| v as f32);
+    fn set_uniforms(p: &mut Params, s: &ParticleSettings, colour: f64, camera: &crate::particles::Camera, gamma: f64) {
         let f = |v: f64| v as f32;
-        p.f("uMVP", mvp);
-        p.f("uModelView", model_view);
-        p.f("uEye", &eye);
+        p.f("uMVP", &camera.mvp);
+        p.f("uModelView", &camera.model_view);
+        p.f("uEye", &camera.eye);
         p.f("uSpot", &[f(s.spot_pos_x), f(s.spot_pos_y), f(s.spot_pos_z)]);
         p.f("uAttn", &[f(s.spot_attn_x), f(s.spot_attn_y), f(s.spot_attn_z)]);
         p.f("uLight", &[f(s.lambert_coeff), f(s.specular_coeff), f(s.exposure), f(s.specular_power)]);
@@ -49,7 +49,7 @@ impl Particles {
         p.f("uLifeMin", &sim::LIFE_MIN);
         p.f("uLifeMax", &sim::LIFE_MAX);
         p.f("uFocus", &[f(s.near_focus), f(s.near_focus + s.near_focus_dist), f(s.far_focus), f(s.far_focus + s.far_focus_dist)]);
-        p.f("uFocusCurves", &[f(s.near_focus_pow), f(s.far_focus_pow), f(CAMERA.fovy)]);
+        p.f("uFocusCurves", &[f(s.near_focus_pow), f(s.far_focus_pow), camera.fovy]);
         p.f("uParticleSize", &[f(s.size_middle), f(s.size_near), f(s.size_far)]);
         p.f("uDarkness", &[f(s.near_darkness), f(s.far_darkness)]);
         p.f("uNearControl", &[f(s.size_align), f(s.near_fuzziness), f(s.near_align), 0.0]);
@@ -66,7 +66,8 @@ impl Particles {
     /// Draws `system` over `canvas`. With `gpu_source` (the particle backend's `verts` and indirect-`args` buffers),
     /// the instances and their count come from the GPU - no vertex upload, an indirect draw - for gpuParticles.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, canvas: &Tex, system: &System, palette: &[u32], gamma: f64, gpu_source: Option<(&wgpu::Buffer, &wgpu::Buffer)>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, canvas: &Tex, system: &System, palette: &[u32], gamma: f64, gpu_source: Option<(&wgpu::Buffer, &wgpu::Buffer)>, view: Option<&crate::fourth_wall::View>) {
         let count = system.count;
         if count == 0 || canvas.width == 0 || canvas.height == 0 {
             return;
@@ -74,10 +75,12 @@ impl Particles {
         let aspect = canvas.width as f64 / canvas.height as f64;
         let subframes = crate::wave::subframes();
         let share = 1.0 / subframes.len() as f64;
-        if palette != self.palette.as_slice() && !palette.is_empty() {
+        let firmware = crate::firmware::changes();
+        if (palette != self.palette.as_slice() || firmware != self.firmware) && !palette.is_empty() {
             self.palette = palette.to_vec();
+            self.firmware = firmware;
             let size = IRIDESCENT_SIZE as u32;
-            gpu.write(&self.iridescent.texture, size, size, wgpu::TextureFormat::Rgba8Unorm, &iridescent_texels(palette));
+            gpu.write(&self.iridescent.texture, size, size, wgpu::TextureFormat::Rgba8Unorm, &iridescent_image(palette));
         }
         // The CPU path uploads the vertex records; the GPU path draws straight from the backend's buffer.
         if gpu_source.is_none() {
@@ -94,10 +97,10 @@ impl Particles {
             gpu.queue.write_buffer(&self.instances, 0, as_bytes(&system.output[..count * OUT_STRIDE]));
         }
         for &(dolly, _) in &subframes {
-            let (mvp, model_view) = mvp(aspect, dolly);
+            let camera = crate::particles::Camera::new(aspect, dolly, view);
             for pass in &self.passes {
                 let mut p = pass.params();
-                Self::set_uniforms(&mut p, &system.effective, system.color_fade.value * share, &mvp, &model_view, gamma, dolly);
+                Self::set_uniforms(&mut p, &system.effective, system.color_fade.value * share, &camera, gamma);
                 let textures = [("uIridescent", &self.iridescent)];
                 let geometry = match gpu_source {
                     Some((verts, args)) => Geometry::InstancedIndirect { vertices: [&self.corners, verts], indirect: args },

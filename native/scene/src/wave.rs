@@ -36,6 +36,15 @@ const LATTICE_TIME: f64 = 10.0; // _Time is ten times the lines' clock as the fr
 // and loses 0.005 a frame.
 const CROSS_STEP: f64 = 0.005;
 const CELL_LIMIT: f64 = 0.999; // spline.elf keeps the normalised point inside the lattice (0x3f7fbe76)
+// Not the console's: the most presses held at once (Wave::press, a poke's, which lasts about a second).
+const PRESSES: usize = 16;
+// The swell's (the native app's own, `Swell`): how hard its sheet pulls back to flat, per second squared; the longest
+// step it is moved on by, in seconds; the height and speed under which it counts as still, and stops; and the most
+// weights a frame.
+const SWELL_SPRING: f32 = 6.0;
+const SWELL_STEP: f64 = 1.0 / 120.0;
+const SWELL_STILL: f32 = 1e-5;
+const LOADS: usize = 32;
 
 /// The camera the particles use too: eye at (0, 0, 2) looking down -z (_Modelview, _ModelviewProjection).
 pub struct Camera {
@@ -299,15 +308,20 @@ fn shape(x: f64, p1: f64) -> f64 {
 }
 
 /// What the task receives, A0 (0x4f814): the points interpolated from before the last step by what is left in the
-/// accumulator, then shaped.
-fn receive(lines: &Lines, p1: f64, out: &mut [f32]) {
+/// accumulator, then shaped. `pressed` is the native app's own: how far a poke's presses push each point down just now
+/// (`Wave::press`), before it is shaped; None, and it is the console's to the bit.
+fn receive(lines: &Lines, p1: f64, pressed: Option<&[f32]>, out: &mut [f32]) {
     let (p, prev, a) = (&lines.p, &lines.prev, lines.acc);
     for i in (0..4 * COUNT).step_by(4) {
         let lerp = |k: usize| prev[i + k] as f64 + (p[i + k] as f64 - prev[i + k] as f64) * a;
         let x = lerp(0);
         let sc = shape(x, p1);
+        let y = match pressed {
+            Some(down) => lerp(1) - down[i / 4] as f64,
+            None => lerp(1),
+        };
         out[i] = x as f32;
-        out[i + 1] = (lerp(1) * sc) as f32;
+        out[i + 1] = (y * sc) as f32;
         out[i + 2] = (lerp(2) * sc) as f32;
         out[i + 3] = 1.0;
     }
@@ -635,6 +649,116 @@ impl Frame {
     }
 }
 
+/// A press on the wave - the native app's own, a poke's (`Wave::press`): the points it reaches, each with its share
+/// of it, how deep it goes at its deepest, in the lines' units, the seconds it takes to go in and to be let go, and
+/// how far along it is.
+struct Press {
+    shares: Vec<(usize, f32)>,
+    depth: f64,
+    press: f64,
+    release: f64,
+    age: f64,
+}
+
+impl Press {
+    /// How far in it is, 0 to 1: eased in over `press`, then eased back out over `release`.
+    fn level(&self) -> f64 {
+        let ease = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        if self.age < self.press {
+            ease(self.age / self.press)
+        } else {
+            1.0 - ease((self.age - self.press) / self.release)
+        }
+    }
+}
+
+/// A weight on the wave for the coming frame - the native app's own (`Wave::weigh`): where it rests among the lines'
+/// points (its row and its column, fractions between them), how deep it presses the wave at rest, in the lines' units,
+/// and over how many points round it.
+#[derive(Clone, Copy)]
+struct Load {
+    row: f32,
+    col: f32,
+    depth: f32,
+    radius: f32,
+}
+
+/// The swell - the native app's own, a simulation apart from the console's lines: a sheet of heights over the lines'
+/// 19 x 19 points, flat at rest, which what floats on the wave presses down where it rests (`Wave::weigh`) and which
+/// carries that on as a damped wave of its own - spreading at `speed` points a second, springing back, dying away by
+/// `damping` a second. It is laid over the points the task receives, as the pokes' presses are (`receive`), and the
+/// lines never know of it. Still, with nothing on it, it is not run at all.
+struct Swell {
+    h: Vec<f32>,
+    v: Vec<f32>,
+    force: Vec<f32>,
+    loads: Vec<Load>,
+    live: bool,
+}
+
+impl Swell {
+    fn new() -> Self {
+        Swell { h: vec![0.0; COUNT], v: vec![0.0; COUNT], force: vec![0.0; COUNT], loads: Vec::new(), live: false }
+    }
+
+    fn clear(&mut self) {
+        self.h.fill(0.0);
+        self.v.fill(0.0);
+        self.loads.clear();
+        self.live = false;
+    }
+
+    /// Moves it on by `dt` seconds under the frame's weights, which it takes.
+    fn step(&mut self, dt: f64, speed: f64, damping: f64) {
+        if !self.live && self.loads.is_empty() {
+            return;
+        }
+        let c2 = (speed * speed).max(0.0) as f32;
+        let damping = damping.max(0.0) as f32;
+        // Each weight's push: a bell over the points round it, as hard as holds the sheet `depth` down at rest - its
+        // pull back to flat and, by the bell's own curve, its neighbours' pull on it.
+        self.force.fill(0.0);
+        for l in &self.loads {
+            let r = l.radius.max(0.3);
+            let push = (4.0 * c2 / (r * r) + SWELL_SPRING) * l.depth;
+            for row in 0..N {
+                for col in 0..N {
+                    let d2 = ((row as f32 - l.row).powi(2) + (col as f32 - l.col).powi(2)) / (r * r);
+                    if d2 < 9.0 {
+                        self.force[N * row + col] += push * (-d2).exp();
+                    }
+                }
+            }
+        }
+        let loaded = !self.loads.is_empty();
+        self.loads.clear();
+        let steps = (dt.max(0.0) / SWELL_STEP).ceil().clamp(0.0, 16.0) as usize;
+        let h = if steps > 0 { (dt / steps as f64) as f32 } else { 0.0 };
+        for _ in 0..steps {
+            for row in 0..N {
+                for col in 0..N {
+                    let i = N * row + col;
+                    let at = |r: usize, c: usize| self.h[N * r + c];
+                    let around = at(row.saturating_sub(1), col) + at((row + 1).min(N - 1), col) + at(row, col.saturating_sub(1)) + at(row, (col + 1).min(N - 1));
+                    let pull = c2 * (around - 4.0 * self.h[i]) - SWELL_SPRING * self.h[i] - damping * self.v[i] - self.force[i];
+                    self.v[i] += pull * h;
+                }
+            }
+            for i in 0..COUNT {
+                self.h[i] += self.v[i] * h;
+            }
+        }
+        self.live = loaded || self.h.iter().chain(&self.v).any(|x| x.abs() > SWELL_STILL);
+        if !self.live {
+            self.h.fill(0.0);
+            self.v.fill(0.0);
+        }
+    }
+}
+
 pub struct Wave {
     lines: Lines,
     start: Lines,
@@ -648,6 +772,14 @@ pub struct Wave {
     row_pos: Vec<f64>,
     row_slope: Vec<f64>,
     sample_basis: SampleBasis,
+    /// The native app's pokes' presses under way (`press`), and what they come to at each point this frame.
+    presses: Vec<Press>,
+    pressed: Vec<f32>,
+    /// The swell under what floats on the wave (`weigh`), and how fast it spreads, in the lines' points a second, and
+    /// how soon it dies, a second.
+    swell: Swell,
+    pub swell_speed: f64,
+    pub swell_damping: f64,
     /// 16384 records of 8 floats, as spline.elf writes them: position (clip space), then normal. Built only while the
     /// surface is built on the CPU.
     pub mesh: Vec<f32>,
@@ -670,6 +802,11 @@ impl Wave {
             row_pos: vec![0.0; N * MESH * 4],
             row_slope: vec![0.0; N * MESH * 4],
             sample_basis: SampleBasis::new(),
+            presses: Vec::new(),
+            pressed: vec![0.0; COUNT],
+            swell: Swell::new(),
+            swell_speed: 1.2,
+            swell_damping: 1.5,
             mesh: vec![0.0; VERTICES * RECORD],
             lattice_time: 0.0,
             steps: 0,
@@ -682,6 +819,8 @@ impl Wave {
     /// The reset (0x4e624): the points and velocities from the start, the clocks, the accumulator and the noise to 0,
     /// and the lattice's crossing over, which setting the clock starts, called off, its times at 0.
     pub fn reset(&mut self) {
+        self.presses.clear();
+        self.swell.clear();
         let l = &mut self.lines;
         l.p.copy_from_slice(&self.start.p);
         l.prev.copy_from_slice(&self.start.p);
@@ -700,15 +839,16 @@ impl Wave {
         std::mem::swap(&mut self.frame, &mut self.prev);
         let t = LATTICE_TIME * self.lines.clock;
         let old = cross_frame(&mut self.lines.ffd, t, dt_sec);
-        self.lines.acc = (self.lines.acc + dt_sec.max(0.0) * STEP_HZ).min(MAX_STEPS_PER_FRAME + 1.0);
+        self.lines.acc = (self.lines.acc + dt_sec.max(0.0) * STEP_HZ).min(crate::sim::frame_steps(MAX_STEPS_PER_FRAME) + 1.0);
         let params = LineParams::from(settings);
         while self.lines.acc > 1.0 {
             step(&mut self.lines, &params);
             self.lines.acc -= 1.0;
             self.steps += 1;
         }
+        let pressed = self.settle_presses(dt_sec).then_some(&self.pressed[..]);
         let f = &mut self.frame;
-        receive(&self.lines, settings.ffd_param1, &mut f.received);
+        receive(&self.lines, settings.ffd_param1, pressed, &mut f.received);
         build_lattice(t, settings, &mut self.lattice_ctrl, &mut f.lattice);
         if old > 0.0 {
             build_lattice(self.lines.ffd.from, settings, &mut self.lattice_ctrl, &mut self.lattice_old);
@@ -739,6 +879,147 @@ impl Wave {
     /// Vertex ix of line iy of this frame's surface, in clip space: x, y, z and w, as the mesh holds them.
     pub fn vertex(&mut self, ix: usize, iy: usize) -> [f32; 4] {
         self.frame.vertex(&self.sample_basis, ix, iy, &mut self.weights)
+    }
+
+    /// A poke's press (the native app's, pokePress): a dent `depth` deep, in the lines' units, at the point nearest
+    /// `at` on the screen (-1 to 1) and, falling off, over `radius` points around it, going in over `press_sec`
+    /// seconds and let go over `release_sec`. It is laid over the points the task receives (`receive`), frame by
+    /// frame, and never written into the lines, whose simulation runs on untouched - so what is taken from a point is
+    /// given back exactly, and once the press is over the wave is as it would have been. `project` takes a vertex of
+    /// the surface in clip space to the screen under the camera the scene is seen through (the 4th Wall's, if any).
+    /// The surface is read at each span's first sample, where the B-spline lies nearest the span's second point:
+    /// 16 x 16 vertices rather than all of them.
+    pub fn press(&mut self, at: [f32; 2], depth: f64, radius: f64, press_sec: f64, release_sec: f64, project: &dyn Fn([f32; 4]) -> Option<[f32; 2]>) {
+        if depth.is_nan() || depth <= 0.0 {
+            return;
+        }
+        let mut best: Option<(f32, usize, usize)> = None;
+        for iy in (0..MESH).step_by(SAMPLES) {
+            for ix in (0..MESH).step_by(SAMPLES) {
+                let Some(p) = project(self.vertex(ix, iy)) else { continue };
+                let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2);
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, iy / SAMPLES + 1, ix / SAMPLES + 1));
+                }
+            }
+        }
+        let Some((_, r0, c0)) = best else { return };
+        let reach = radius.max(1e-3);
+        let mut shares = Vec::new();
+        for r in 0..N {
+            for c in 0..N {
+                let d = ((r as f64 - r0 as f64).powi(2) + (c as f64 - c0 as f64).powi(2)).sqrt() / reach;
+                if d <= 3.0 {
+                    shares.push((N * r + c, (-d * d).exp() as f32));
+                }
+            }
+        }
+        if self.presses.len() == PRESSES {
+            self.presses.remove(0);
+        }
+        self.presses.push(Press { shares, depth, press: press_sec.max(1e-3), release: release_sec.max(1e-3), age: 0.0 });
+    }
+
+    /// A weight resting on the wave through the coming frame (the native app's: what floats on it): at `row` and `col`
+    /// among the lines' points (fractions between them; a vertex of the surface lies at its index over 8, plus 1),
+    /// pressing the swell `depth` down at rest, in the lines' units, over `radius` points round it. Handed in again
+    /// each frame while it rests there.
+    pub fn weigh(&mut self, row: f32, col: f32, depth: f32, radius: f32) {
+        if depth.is_finite() && row.is_finite() && col.is_finite() && depth != 0.0 && self.swell.loads.len() < LOADS {
+            self.swell.loads.push(Load { row, col, depth, radius });
+        }
+    }
+
+    /// Moves the presses and the swell on by `dt` seconds - the presses that are over dropped - and works out how far
+    /// down they push each point: the deepest of the presses there, so that presses that overlap do not add up, and
+    /// the swell besides. Whether anything pushes at all.
+    fn settle_presses(&mut self, dt: f64) -> bool {
+        for p in &mut self.presses {
+            p.age += dt.max(0.0);
+        }
+        self.presses.retain(|p| p.age < p.press + p.release);
+        self.swell.step(dt, self.swell_speed, self.swell_damping);
+        if self.presses.is_empty() && !self.swell.live {
+            return false;
+        }
+        self.pressed.fill(0.0);
+        for p in &self.presses {
+            let depth = (p.depth * p.level()) as f32;
+            for &(i, share) in &p.shares {
+                self.pressed[i] = self.pressed[i].max(depth * share);
+            }
+        }
+        if self.swell.live {
+            for (down, h) in self.pressed.iter_mut().zip(&self.swell.h) {
+                *down -= h;
+            }
+        }
+        true
+    }
+
+    /// The surface on a grid, every `step`-th vertex each way (and never past the last): each place in clip space,
+    /// as `vertex` gives it, into `places`, and the surface's normal there, as spline.elf writes it beside a vertex
+    /// (the cross product of the slope across the lines with the slope along them, in clip space), into `normals`,
+    /// a row of the grid after a row. How many there are a row. Worked out as the surface itself is - along the
+    /// lines first, then across - so a whole grid costs far less than its vertices asked for one by one, and the
+    /// normals are the surface's own rather than read off its neighbours.
+    pub fn grid(&mut self, step: usize, places: &mut Vec<[f32; 4]>, normals: &mut Vec<[f32; 3]>) -> usize {
+        let step = step.max(1);
+        let n = (MESH - 1) / step + 1;
+        let at = |i: usize| (i * step).min(MESH - 1);
+        let (sb, weights) = (&self.sample_basis, &mut self.weights);
+        // Every control point, worked out if it was not: the sweep takes them all.
+        for point in 0..COUNT {
+            self.frame.control(point, weights);
+        }
+        let control = &self.frame.control[..];
+        let (row_pos, row_slope) = (&mut self.row_pos, &mut self.row_slope);
+        // Along the lines: each control row at the grid's columns.
+        for r in 0..N {
+            for i in 0..n {
+                let ix = at(i);
+                let (span, wb) = (ix >> 3, 4 * (ix & 7));
+                let c = &control[4 * (N * r + span)..4 * (N * r + span) + 16];
+                let (w, d) = (&sb.pos[wb..wb + 4], &sb.slope[wb..wb + 4]);
+                let (mut p, mut s) = ([0.0f64; 4], [0.0f64; 3]);
+                for b in 0..4 {
+                    for k in 0..4 {
+                        p[k] += w[b] * c[4 * b + k] as f64;
+                    }
+                    for k in 0..3 {
+                        s[k] += d[b] * c[4 * b + k] as f64;
+                    }
+                }
+                let o = 4 * (MESH * r + ix);
+                row_pos[o..o + 4].copy_from_slice(&p);
+                row_slope[o..o + 3].copy_from_slice(&s);
+            }
+        }
+        // Across them: each of the grid's rows.
+        places.clear();
+        normals.clear();
+        for j in 0..n {
+            let iy = at(j);
+            let (span, wa) = (iy >> 3, 4 * (iy & 7));
+            for i in 0..n {
+                let ix = at(i);
+                let (mut p, mut t, mut s) = ([0.0f64; 4], [0.0f64; 3], [0.0f64; 3]);
+                for a in 0..4 {
+                    let o = 4 * (MESH * (span + a) + ix);
+                    let (w, d) = (sb.pos[wa + a], sb.slope[wa + a]);
+                    for k in 0..4 {
+                        p[k] += w * row_pos[o + k];
+                    }
+                    for k in 0..3 {
+                        t[k] += d * row_pos[o + k];
+                        s[k] += w * row_slope[o + k];
+                    }
+                }
+                places.push(p.map(|v| v as f32));
+                normals.push([(t[1] * s[2] - t[2] * s[1]) as f32, (t[2] * s[0] - t[0] * s[2]) as f32, (t[0] * s[1] - t[1] * s[0]) as f32]);
+            }
+        }
+        n
     }
 
     /// The weights at a span's eight samples, t = j x 16/127, four each, and their slopes, for the GPU's surface.
@@ -805,4 +1086,146 @@ fn make_start() -> Lines {
         }
     }
     start
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::WaveSettings;
+
+    const DT: f64 = 1.0 / 60.0;
+    const ASPECT: f64 = 16.0 / 9.0;
+
+    fn project(v: [f32; 4]) -> Option<[f32; 2]> {
+        (v[3] > 1e-4).then(|| [v[0] / v[3], v[1] / v[3]])
+    }
+
+    /// Two waves alike, run in for a second.
+    fn pair(s: &WaveSettings) -> (Wave, Wave) {
+        let (mut quiet, mut poked) = (Wave::new(), Wave::new());
+        for _ in 0..60 {
+            quiet.update(s, DT, ASPECT, true);
+            poked.update(s, DT, ASPECT, true);
+        }
+        (quiet, poked)
+    }
+
+    /// How far down the screen the pressed wave's vertex lies below the quiet one's.
+    fn dent(quiet: &mut Wave, poked: &mut Wave, (ix, iy): (usize, usize)) -> f32 {
+        project(quiet.vertex(ix, iy)).unwrap()[1] - project(poked.vertex(ix, iy)).unwrap()[1]
+    }
+
+    /// A poke's press goes in gradually under the pointer, and little anywhere far from it; it comes back out
+    /// gradually; the lines never know of it; and once it is over the wave is the quiet one's to the bit.
+    #[test]
+    fn press_goes_in_and_is_given_back() {
+        let s = WaveSettings::default();
+        let (mut quiet, mut poked) = pair(&s);
+        let (near, far) = ((64, 64), (8, 120));
+        let at = project(quiet.vertex(near.0, near.1)).unwrap();
+        poked.press(at, 0.3, 1.5, 0.25, 0.75, &project);
+        let mut dents = Vec::new();
+        let mut elsewhere = 0.0;
+        for frame in 1..=66 {
+            quiet.update(&s, DT, ASPECT, true);
+            poked.update(&s, DT, ASPECT, true);
+            dents.push(dent(&mut quiet, &mut poked, near));
+            if frame == 15 {
+                elsewhere = dent(&mut quiet, &mut poked, far).abs();
+            }
+            assert!(quiet.lines.p == poked.lines.p && quiet.lines.v == poked.lines.v, "the lines are untouched, frame {frame}");
+        }
+        // A quarter of a second in, at 60 frames a second: its deepest.
+        let deepest = dents[14];
+        assert!(deepest > 0.02, "pressed down on the screen at its deepest: {deepest}");
+        assert!(elsewhere < deepest * 0.05, "far from it the surface is as it was: {elsewhere} against {deepest}");
+        assert!(dents[0] < deepest * 0.05, "it goes in gradually, not at once: {} of {deepest}", dents[0]);
+        assert!(dents[..15].windows(2).all(|w| w[1] >= w[0] - 1e-6), "deeper all the way in: {:?}", &dents[..15]);
+        assert!(dents[14..].windows(2).all(|w| w[1] <= w[0] + 1e-6), "and shallower all the way out: {:?}", &dents[14..]);
+        let half = dents[14 + 22];
+        assert!(half > deepest * 0.3 && half < deepest * 0.7, "about half way back out half way through: {half} of {deepest}");
+        assert!(quiet.frame.received == poked.frame.received, "given back exactly");
+        assert!(poked.presses.is_empty(), "and over");
+    }
+
+    /// The grid is the surface: its places are the vertices', and its normals the mesh's own.
+    #[test]
+    fn grid_is_the_surface() {
+        let s = WaveSettings::default();
+        let mut wave = Wave::new();
+        for _ in 0..60 {
+            wave.update(&s, DT, ASPECT, true);
+        }
+        let (mut places, mut normals) = (Vec::new(), Vec::new());
+        let n = wave.grid(3, &mut places, &mut normals);
+        assert_eq!((n, places.len(), normals.len()), (43, 43 * 43, 43 * 43));
+        for (j, i) in [(0, 0), (5, 9), (21, 30), (42, 42), (17, 42)] {
+            let (ix, iy) = ((i * 3).min(MESH - 1), (j * 3).min(MESH - 1));
+            assert_eq!(places[n * j + i], wave.vertex(ix, iy), "the vertex ({ix}, {iy})");
+            let v = RECORD * (MESH * iy + ix);
+            assert_eq!(normals[n * j + i], [wave.mesh[v + 4], wave.mesh[v + 5], wave.mesh[v + 6]], "its normal");
+        }
+    }
+
+    /// A weight resting on the wave presses its swell down under it, about as deep as asked, the lines untouched;
+    /// taken off, the swell rings out and dies, and the wave is the quiet one's to the bit again.
+    #[test]
+    fn swell_bears_a_weight_and_dies_away() {
+        let s = WaveSettings::default();
+        let (mut quiet, mut loaded) = pair(&s);
+        // The surface's vertex (64, 64) lies at the lines' point (9, 9).
+        let near = (64, 64);
+        let mut press = Wave::new();
+        for _ in 0..60 {
+            press.update(&s, DT, ASPECT, true);
+        }
+        let at = project(press.vertex(near.0, near.1)).unwrap();
+        press.press(at, 0.1, 1.5, 0.25, 0.75, &project);
+        for _ in 0..15 {
+            press.update(&s, DT, ASPECT, true);
+        }
+        for frame in 0..240 {
+            loaded.weigh(9.0, 9.0, 0.1, 1.5);
+            quiet.update(&s, DT, ASPECT, true);
+            loaded.update(&s, DT, ASPECT, true);
+            assert!(quiet.lines.p == loaded.lines.p && quiet.lines.v == loaded.lines.v, "the lines are untouched, frame {frame}");
+        }
+        // Against a poke's press as deep and as wide at its deepest, a quarter of a second in.
+        let mut still = Wave::new();
+        for _ in 0..75 {
+            still.update(&s, DT, ASPECT, true);
+        }
+        let pressed = dent(&mut still, &mut press, near);
+        let borne = dent(&mut quiet, &mut loaded, near);
+        assert!(borne > pressed * 0.6 && borne < pressed * 1.4, "about as deep as asked: {borne} against a press's {pressed}");
+        for _ in 0..1800 {
+            quiet.update(&s, DT, ASPECT, true);
+            loaded.update(&s, DT, ASPECT, true);
+        }
+        assert!(!loaded.swell.live, "died away");
+        assert!(quiet.frame.received == loaded.frame.received, "and the wave is as it would have been");
+    }
+
+    /// Presses that overlap do not add up: poked again while pressed, the wave goes no deeper than one press takes it.
+    #[test]
+    fn presses_do_not_add_up() {
+        let s = WaveSettings::default();
+        let near = (64, 64);
+        let mut deepest = [0.0f32; 2];
+        for (which, again) in [false, true].into_iter().enumerate() {
+            let (mut quiet, mut poked) = pair(&s);
+            let at = project(quiet.vertex(near.0, near.1)).unwrap();
+            poked.press(at, 0.3, 1.5, 0.25, 0.75, &project);
+            for frame in 1..=40 {
+                if again && frame == 10 {
+                    poked.press(at, 0.3, 1.5, 0.25, 0.75, &project);
+                }
+                quiet.update(&s, DT, ASPECT, true);
+                poked.update(&s, DT, ASPECT, true);
+                deepest[which] = deepest[which].max(dent(&mut quiet, &mut poked, near));
+            }
+        }
+        assert!(deepest[1] < deepest[0] * 1.05, "no deeper for a second poke: {} against {}", deepest[1], deepest[0]);
+        assert!(deepest[1] > deepest[0] * 0.95, "nor shallower: {} against {}", deepest[1], deepest[0]);
+    }
 }

@@ -1,12 +1,13 @@
 //! The backdrop's pass, a port of `backdrop.js`: back_colours0.fpo over the month textures' fits (`months.rs`) or
-//! back_colours1.fpo, re-authored, eased in from a snapshot of the backdrop as the console's are. Used by `spline.rs`,
+//! back_colours1.fpo, re-authored, eased in from a snapshot of the backdrop as the console's are. With the user's own
+//! firmware read (firmware.rs), back_colours0 reads its month textures themselves rather than their fits. Used by `spline.rs`,
 //! which draws it at the moment `scene.rs` hands it into the buffer `postprocess.rs` lays under the wave. The page's
 //! gradient presets, which its panel no longer offers, are left out: this is its Auto.
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use glow::HasContext;
 
-use crate::gl_util::{quad, Gl, Program, Target, FULLSCREEN_VS};
+use crate::gl_util::{quad, texture, Gl, Program, Target, FULLSCREEN_VS};
 use crate::months;
 use crate::settings::WaveSettings;
 
@@ -19,12 +20,48 @@ const MUSIC_CLOCK: f64 = 1000.0 / 24.0;
 const DAYSPREAD_MIN: f64 = 1.0;
 const DAYSPREAD_MAX: f64 = 3.0;
 
-/// The moment last handed to the backdrop, how long it takes to ease in, and a count of the hand-overs.
+/// The moment last handed to the backdrop, how long it takes to ease in, by what curve, and a count of the hand-overs.
 #[derive(Clone, Debug)]
 pub struct Moment {
     pub date: NaiveDateTime,
     pub seconds: f64,
     pub serial: u64,
+    pub ease: Ease,
+}
+
+/// How a moment eases in: the console's smoothstep, as every hand-over of its takes, or a curve of the app's own for
+/// the one out of the XMB's start (startSunCurve).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Ease {
+    #[default]
+    Smooth,
+    InOutQuint,
+    InOutExpo,
+}
+
+impl Ease {
+    /// startSunCurve's value.
+    pub fn from_setting(v: f64) -> Ease {
+        match v.round() as i32 {
+            1 => Ease::InOutQuint,
+            2 => Ease::InOutExpo,
+            _ => Ease::Smooth,
+        }
+    }
+
+    /// How far in, `timer` seconds into `fade`: the smoothstep as the console's (the very sum, for the same bits).
+    pub fn at(self, fade: f64, timer: f64) -> f64 {
+        let t = if fade > 0.0 { (timer / fade).clamp(0.0, 1.0) } else { 1.0 };
+        match self {
+            Ease::Smooth => smoothstep(0.0, fade, timer),
+            Ease::InOutQuint if t < 0.5 => 16.0 * t.powi(5),
+            Ease::InOutQuint => 1.0 - (2.0 - 2.0 * t).powi(5) / 2.0,
+            Ease::InOutExpo if t <= 0.0 => 0.0,
+            Ease::InOutExpo if t >= 1.0 => 1.0,
+            Ease::InOutExpo if t < 0.5 => 2f64.powf(20.0 * t - 10.0) / 2.0,
+            Ease::InOutExpo => (2.0 - 2f64.powf(10.0 - 20.0 * t)) / 2.0,
+        }
+    }
 }
 
 /// The scene's smoothstep (0x3e980, and 0x453ac for _Alpha).
@@ -201,6 +238,24 @@ void main() {
   oColor = vec4(mix(night, day, uNightDayBlend), uAlpha);
 }";
 
+/// CONSOLE_FS reading the firmware's month textures, bound as its four samplers under the fits' names, in place of the
+/// fits: read linearly at the quintic step's coordinates, as the console's texture units read them.
+pub fn console_tex_fs() -> String {
+    let mut fs = CONSOLE_FS.to_string();
+    for name in ["uDay1", "uDay2", "uNight1", "uNight2"] {
+        let (decl, call) = (format!("uniform vec3 {name}[10];"), format!("month({name}, st)"));
+        assert!(fs.contains(&decl) && fs.contains(&call));
+        fs = fs.replace(&decl, &format!("uniform sampler2D {name};")).replace(&call, &format!("texture({name}, st).rgb"));
+    }
+    let start = fs.find("// A month's texture, from its cubic fit.").unwrap();
+    let end = fs[start..].find("}\n").unwrap() + start + 2;
+    fs.replace_range(start..end, "");
+    fs
+}
+
+/// The console program's uniforms, the fits' or the textures' four first.
+const CONSOLE_UNIFORMS: [&str; 10] = ["uDay1", "uDay2", "uNight1", "uNight2", "uDayTime", "uNightTime", "uMonthTime", "uNightBrightness", "uNightDayBlend", "uAlpha"];
+
 // back_colours1.fpo, re-authored from RPCS3's decompilation and checked against it to float precision: no texture, a
 // light that fades down the screen in each channel, a broad glow from beyond its top right corner, a small one low on
 // the left whose red tightens and loosens with the clock, and a soft edge that darkens the bottom left.
@@ -240,6 +295,7 @@ struct State {
     serial: Option<u64>,
     timer: f64,
     fade: f64,
+    ease: Ease,
 }
 
 pub struct Backdrop {
@@ -249,6 +305,10 @@ pub struct Backdrop {
     quad: glow::VertexArray,
     months_day: Vec<Vec<f32>>,
     months_night: Vec<Vec<f32>>,
+    /// CONSOLE_FS over the firmware's textures, made when they first come, and the textures - the days', then the
+    /// nights' - with firmware.rs's count of changes they were taken at.
+    textured: Option<Program>,
+    month_tex: (u64, Vec<glow::Texture>),
     state: State,
     snapshot: Option<Target>,
     /// Shows the first moment at once, without easing it in from black: for a renderer that takes over from another.
@@ -273,7 +333,7 @@ impl Backdrop {
             FULLSCREEN_VS,
             CONSOLE_FS,
             &["aPos"],
-            &["uDay1", "uDay2", "uNight1", "uNight2", "uDayTime", "uNightTime", "uMonthTime", "uNightBrightness", "uNightDayBlend", "uAlpha"],
+            &CONSOLE_UNIFORMS,
         );
         let music = Program::new(gl, FULLSCREEN_VS, MUSIC_FS, &["aPos"], &["uDayTime", "uAlpha"]);
         let copy = Program::new(gl, FULLSCREEN_VS, COPY_FS, &["aPos"], &["uSrc"]);
@@ -284,7 +344,9 @@ impl Backdrop {
             quad: quad(gl),
             months_day: months::DAY.iter().map(flat).collect(),
             months_night: months::NIGHT.iter().map(flat).collect(),
-            state: State { shader: 0, date: None, serial: None, timer: 0.0, fade: 0.0 },
+            textured: None,
+            month_tex: (0, Vec::new()),
+            state: State { shader: 0, date: None, serial: None, timer: 0.0, fade: 0.0, ease: Ease::Smooth },
             snapshot: None,
             settled: false,
             black: false,
@@ -309,7 +371,30 @@ impl Backdrop {
     /// copied aside as it stands (0x52784), and every frame then draws that copy and the program over it by _Alpha,
     /// the smoothstep of the frame time since over the ease's length (0x52ef0, 0x453ac), which stops counting at one
     /// and a half times that length.
+    /// Takes in the firmware's month textures as firmware.rs's active ones change. Whether there are any.
+    fn take_months(&mut self, gl: &Gl) -> bool {
+        let (count, months) = crate::firmware::active();
+        if count != self.month_tex.0 {
+            self.month_tex.0 = count;
+            for t in self.month_tex.1.drain(..) {
+                unsafe { gl.delete_texture(t) };
+            }
+            if let Some(m) = months.as_ref().and_then(|a| a.months()) {
+                let (w, h) = (crate::firmware::MONTH_W as i32, crate::firmware::MONTH_H as i32);
+                for px in m.day.iter().chain(&m.night) {
+                    let t = texture(gl, w, h, glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE, glow::CLAMP_TO_EDGE, Some(px));
+                    self.month_tex.1.push(t);
+                }
+                if self.textured.is_none() {
+                    self.textured = Some(Program::new(gl, FULLSCREEN_VS, &console_tex_fs(), &["aPos"], &CONSOLE_UNIFORMS));
+                }
+            }
+        }
+        !self.month_tex.1.is_empty()
+    }
+
     pub fn draw(&mut self, gl: &Gl, s: &WaveSettings, moment: &Moment, dt_sec: f64, target: &Target) {
+        let textured = self.take_months(gl);
         unsafe {
             gl.bind_vertex_array(Some(self.quad));
         }
@@ -324,6 +409,7 @@ impl Backdrop {
             st.serial = Some(moment.serial);
             st.date = Some(moment.date);
             st.fade = moment.seconds;
+            st.ease = moment.ease;
             st.timer = 0.0;
             if self.settled {
                 self.settled = false;
@@ -333,6 +419,7 @@ impl Backdrop {
         if shader != st.shader {
             st.shader = shader;
             st.fade = SHADER_FADE;
+            st.ease = Ease::Smooth;
             st.timer = 0.0;
         }
         if self.snapshot.is_none() {
@@ -354,7 +441,7 @@ impl Backdrop {
         self.copy_from(gl, shot.tex);
 
         let st = &self.state;
-        let alpha = if st.timer == st.fade { 1.0 } else { smoothstep(0.0, st.fade, st.timer) };
+        let alpha = if st.timer == st.fade { 1.0 } else { st.ease.at(st.fade, st.timer) };
         let u = uniforms(s, st.date.as_ref().unwrap(), shader);
         unsafe {
             if shader == 1 {
@@ -363,12 +450,23 @@ impl Backdrop {
                 gl.uniform_1_f32(p.u("uDayTime"), u.day_time as f32);
                 gl.uniform_1_f32(p.u("uAlpha"), alpha as f32);
             } else {
-                let p = &self.console;
+                let p = if textured { self.textured.as_ref().unwrap() } else { &self.console };
                 gl.use_program(Some(p.prog));
-                gl.uniform_3_f32_slice(p.u("uDay1"), &self.months_day[u.this_month]);
-                gl.uniform_3_f32_slice(p.u("uDay2"), &self.months_day[u.next_month]);
-                gl.uniform_3_f32_slice(p.u("uNight1"), &self.months_night[u.this_month]);
-                gl.uniform_3_f32_slice(p.u("uNight2"), &self.months_night[u.next_month]);
+                if textured {
+                    let t = &self.month_tex.1;
+                    let bound = [("uDay1", t[u.this_month]), ("uDay2", t[u.next_month]), ("uNight1", t[12 + u.this_month]), ("uNight2", t[12 + u.next_month])];
+                    for (unit, (name, tex)) in bound.into_iter().enumerate() {
+                        gl.active_texture(glow::TEXTURE0 + unit as u32);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        gl.uniform_1_i32(p.u(name), unit as i32);
+                    }
+                    gl.active_texture(glow::TEXTURE0);
+                } else {
+                    gl.uniform_3_f32_slice(p.u("uDay1"), &self.months_day[u.this_month]);
+                    gl.uniform_3_f32_slice(p.u("uDay2"), &self.months_day[u.next_month]);
+                    gl.uniform_3_f32_slice(p.u("uNight1"), &self.months_night[u.this_month]);
+                    gl.uniform_3_f32_slice(p.u("uNight2"), &self.months_night[u.next_month]);
+                }
                 gl.uniform_1_f32(p.u("uDayTime"), u.day_time as f32);
                 gl.uniform_1_f32(p.u("uNightTime"), u.night_time as f32);
                 gl.uniform_1_f32(p.u("uMonthTime"), u.month_time as f32);

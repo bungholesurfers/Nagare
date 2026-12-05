@@ -1409,7 +1409,7 @@ impl System {
             }
         }
 
-        self.step_carry = (self.step_carry + dt_sec * STEP_HZ).min(MAX_STEPS_PER_FRAME);
+        self.step_carry = (self.step_carry + dt_sec * STEP_HZ).min(crate::sim::frame_steps(MAX_STEPS_PER_FRAME));
         while self.step_carry >= 1.0 {
             self.step_carry -= 1.0;
             self.frame_input.step = self.next_step();

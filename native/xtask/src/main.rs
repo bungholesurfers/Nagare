@@ -27,10 +27,11 @@ cargo xtask <task>, from native/:
                        build the release exes (unless --no-build: package those already built, a PGO build's say),
                        package them with Inno Setup 6 into target/installer/nagare-setup-VERSION.exe, and with
                        --install install it silently over the installed copy (Windows)
-  shots DIR [--exe EXE] [-- ARGS...]
+  shots DIR [--exe EXE] [--console-look] [-- ARGS...]
                        regression shots into DIR across the renderer/scene matrix (OpenGL, Vulkan and Vulkan
                        supersampled, plus the day, music, Season Pass and disco variants), at 6 s and 25 s,
-                       each a --test run; ARGS go to every run
+                       each a --test run; ARGS go to every run. --console-look sets 0.1.6's defaults back and
+                       the enhancements added since off, to compare with shots 0.1.6 itself drew
   compare DIR1 DIR2    compare two shots folders byte for byte; fails if any shot differs
   wavediff [--particles] [A B]
                        compare what the CPU vs the GPU builds, as raw data: the wave mesh (gpuWave), or with
@@ -46,6 +47,7 @@ cargo xtask <task>, from native/:
                        hidden, never the user's own (a run autosaves what --set gives it). Quit Nagare first: the
                        runs would share the GPU with it. ARGS go to every run
   perf --reset         put the GPU's clocks back, after a perf cut short
+  boot-sound FILE      make Nagare's boot sound from a sound file of your own (ffmpeg): into its config folder
   ready                everything before a commit: check, pgo, installer --no-build --install
   help                 this
 ";
@@ -86,6 +88,23 @@ const SHOT_RUNS: &[(&str, &[&str])] = &[
     ("vk-disco", &["--renderer", "vulkan", "--set", "musicPlaying=1", "--set", "discoWithMusic=1", "--set", "discoRiseSec=2"]),
 ];
 
+/// `shots --console-look`: what sets every default changed since 0.1.6 back and switches off every enhancement added
+/// since, so that the shots equal those 0.1.6 itself draws (its own exe, `shots DIR --exe`): the proof that nothing
+/// older moved. Every new setting that changes the look by default adds its off value here. The sizes are 0.1.6's
+/// pixels at the shots' 960x540, as values whose f32 products are exact (maru 95 px, the ball 84 px, AE's 128-px zones).
+const CONSOLE_LOOK: &[&str] = &[
+    "aePushTime=1", "aePullTime=2", "aeMeter=0", "aeMetering=1", "aeZonesAcross=7.5", "aeLongTermMin=0",
+    "tonemap=3", "grainIso=800", "grainShutter=0",
+    "maruSteam=7", "maruSaturation=0", "maruSize=17.5925916", "discoSize=15.5555566",
+    "maruRide=0", "maruWeight=0", "maruWake=0", "maruSpray=0", "maruReflection=0",
+    "lanterns=0", "sunGlint=0", "waveGlass=0", "discoSpotsThroughWave=0", "pokePress=0",
+    "startSunSec=1", "startSunCurve=0",
+];
+
+/// What a run adds to CONSOLE_LOOK: 0.1.6 sized AE's zones in the pixels of what it metered, which supersampling
+/// doubles, so its 128-px zones were 15 across there.
+const CONSOLE_LOOK_RUN: &[(&str, &[&str])] = &[("vkss", &["aeZonesAcross=15"])];
+
 type Result<T = ()> = std::result::Result<T, String>;
 
 fn main() {
@@ -110,6 +129,7 @@ fn main() {
         },
         Some("wavediff") => wavediff(&rest),
         Some("perf") => perf(&rest),
+        Some("boot-sound") => boot_sound(&rest),
         Some("ready") => ready(),
         Some("help" | "--help" | "-h") | None => {
             print!("{USAGE}");
@@ -184,12 +204,12 @@ fn build() -> Result {
 fn check() -> Result {
     for target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
         step(&format!("clippy, {target}"));
-        run(cargo().args(["clippy", "--release", "--target", target, "--", "-D", "warnings"]))?;
+        run(cargo().args(["clippy", "--workspace", "--release", "--target", target, "--", "-D", "warnings"]))?;
     }
     step("clippy, xtask itself");
     run(cargo().args(["clippy", "--manifest-path", "xtask/Cargo.toml", "--target-dir", "target/xtask", "--", "-D", "warnings"]))?;
     step("tests");
-    run(cargo().args(["test", "--release"]))
+    run(cargo().args(["test", "--workspace", "--release"]))
 }
 
 /// A release takes every last percent: fat LTO over one codegen unit, and no incremental compilation, where everyday
@@ -343,24 +363,35 @@ fn shots(args: &[&str]) -> Result {
         None => (args, &[][..]),
     };
     let mut out = None;
+    let mut console_look = false;
     let mut exe_path = exe(&native().join("target").join("release"), "nagare");
     let mut it = ours.iter();
     while let Some(a) = it.next() {
         match *a {
             "--exe" => exe_path = PathBuf::from(it.next().ok_or("--exe needs a path")?),
+            "--console-look" => console_look = true,
             dir if out.is_none() => out = Some(PathBuf::from(dir)),
             other => return Err(format!("unexpected {other:?}")),
         }
     }
-    let out = out.ok_or("usage: cargo xtask shots DIR [--exe EXE] [-- ARGS...]")?;
+    let out = out.ok_or("usage: cargo xtask shots DIR [--exe EXE] [--console-look] [-- ARGS...]")?;
+    let sets = |list: &[&str]| list.iter().flat_map(|s| ["--set".to_string(), s.to_string()]).collect::<Vec<_>>();
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     for (name, renderer) in SHOT_RUNS {
         step(&format!("shots: {name}"));
         let file = |what: &str| out.join(format!("{name}-{what}")).display().to_string();
         let mut cmd = Command::new(&exe_path);
-        cmd.args(["--test", "--test-date", "2007-08-11T01:37:00", "--size", "960x540"])
-            .args(*renderer)
-            .args(extra)
+        // The XMB's start, the console's own, whatever startTransition's default: a run's own --set comes after and wins.
+        cmd.args(["--test", "--test-date", "2007-08-11T01:37:00", "--size", "960x540", "--set", "startTransition=0"]);
+        // The console's look goes before the run's own sets (vk-season's startTransition=1 has to win).
+        if console_look {
+            cmd.args(sets(CONSOLE_LOOK));
+        }
+        cmd.args(*renderer);
+        if console_look {
+            cmd.args(CONSOLE_LOOK_RUN.iter().filter(|(n, _)| n == name).flat_map(|(_, s)| sets(s)));
+        }
+        cmd.args(extra)
             .args(["--set", "maruAt=0.4"])
             // The particle sim stays on the CPU for the shots: the GPU path's quaternion orientation drifts (chaotic,
             // visually equivalent), so it isn't byte-deterministic. gpuParticles is validated by `wavediff --particles`.
@@ -625,6 +656,23 @@ fn scratch_config(out: &Path) -> Result<String> {
         }
     }
     Ok(path.display().to_string())
+}
+
+/// Makes the boot sound Nagare plays as it starts (src/boot_sound.rs) from a sound file of the user's own - their
+/// console's firmware's `coldboot_stereo.ac3`, say - with ffmpeg: 16-bit stereo, into the config folder as
+/// boot-sound.wav. Nothing of it goes into the repository.
+fn boot_sound(args: &[&str]) -> Result {
+    let [file] = args else { return Err("usage: cargo xtask boot-sound FILE".into()) };
+    if !Path::new(file).is_file() {
+        return Err(format!("{file}: no such file"));
+    }
+    let folder = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Nagare")).ok_or("no APPDATA: where is the config folder?")?;
+    std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let out = folder.join("boot-sound.wav");
+    step("boot sound");
+    run(Command::new("ffmpeg").args(["-y", "-v", "error", "-i", file, "-ac", "2", "-c:a", "pcm_s16le"]).arg(&out))?;
+    println!("wrote {}", out.display());
+    Ok(())
 }
 
 fn perf(args: &[&str]) -> Result {
