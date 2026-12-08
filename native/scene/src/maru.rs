@@ -73,9 +73,11 @@ void main() {
 
 // The glass reads `uScene`, the frame behind it, where its normal bends the view (`uRefract`, in the screen's 0..1),
 // over a little disc for the frost (`uFog`), each channel bent its own way (`uAberration`). The smoke a soft round
-// sprite broken by two octaves of noise; the painted parts lit plainly. Premultiplied; `uFade` the scene's fade.
+// sprite broken by two octaves of noise; the painted parts lit plainly. Premultiplied; `uFade` the scene's fade, which
+// takes down all that is the boat's own - not what the glass shows of the scene behind, which is faded already, so that
+// as the scene fades in or out the boat goes with it rather than ahead of it, a dark cut-out over a brighter wave.
 // With the scene's light (`uLit`), all that is its own - the glass's body, its highlights, the paint and the smoke -
-// is lit by the scene around it, as `uLight` holds it (`PROBE_FS`): as bright as the frame is there and on the
+// is lit by the scene around it, as `uLight` holds it (`PROBE_FS`, the frame's light as if unfaded): as bright as the frame is there and on the
 // whole, against a frame of middling brightness, and tinted its colour as far as `uTint`. What the glass shows of
 // the scene behind is the scene's already. The lanterns' paper (`lantern.rs`) is lit by its candle alone, as bright
 // as its alpha says, and their light is a soft disc added over the scene, neither lit by the scene.
@@ -214,10 +216,13 @@ void main() {
     }
     seen /= 7.0;
     vec3 body = vColor.rgb;
-    // Coloured glass: the light behind filtered by the body, and a little of its own colour, frosted white.
-    // Milky, lit glass: the light behind filtered by the body, much of the body's own colour, frosted white.
-    vec3 glass = mix(seen, seen * body * 1.4 + body * (0.5 + 0.4 * diffuse) * light, vColor.a);
-    c = glass + (vec3(0.07 + 0.06 * n.y) + vec3(1.0) * (1.2 * spec + 0.14 * sky) + vec3(0.8, 0.92, 1.0) * 0.6 * rim) * light;
+    // Milky, lit glass: the light behind filtered by the body, much of the body's own colour, frosted white - its own
+    // light faded with the scene, what lies behind faded already.
+    vec3 own = light * uFade;
+    vec3 glass = mix(seen, seen * body * 1.4 + body * (0.5 + 0.4 * diffuse) * own, vColor.a);
+    c = glass + (vec3(0.07 + 0.06 * n.y) + vec3(1.0) * (1.2 * spec + 0.14 * sky) + vec3(0.8, 0.92, 1.0) * 0.6 * rim) * own;
+    oColor = vec4(clamp(c, 0.0, 1.0), 1.0) * uWeight;
+    return;
   }
   // Each of a motion blur's places adds its share.
   oColor = vec4(clamp(c, 0.0, 1.0) * uFade, 1.0) * uWeight;
@@ -346,12 +351,14 @@ void main() {
 
 // The scene's light for maru-chan: each of a small map's texels the mean of its part of the frame (8 x 8 taps over
 // it), eased into what the map held (`uKeep` of the new, as it is blended), so that a flash or a particle passing does
-// not flicker the boat.
+// not flicker the boat. Taken as if the scene were not faded (`uFade`, the frame's, kept from 0), as the boat is faded
+// with the scene once, as it is drawn.
 pub const PROBE_FS: &str = "#version 330 core
 in vec2 vUv;
 out vec4 oColor;
 uniform sampler2D uSrc;
 uniform float uKeep;
+uniform float uFade;
 void main() {
   vec2 cell = vec2(1.0 / 16.0, 1.0 / 9.0);
   vec2 base = vUv - 0.5 * cell;
@@ -361,7 +368,7 @@ void main() {
       c += textureLod(uSrc, base + (vec2(float(i), float(j)) + 0.5) / 8.0 * cell, 0.0).rgb;
     }
   }
-  oColor = vec4(c / 64.0, uKeep);
+  oColor = vec4(c / 64.0 / max(uFade, 0.05), uKeep);
 }";
 
 /// The most times a second the scene's light map takes in the frame.
@@ -1756,7 +1763,7 @@ impl MaruGl {
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             let down = Program::new(gl, crate::gl_util::FULLSCREEN_VS, DOWN_FS, &["aPos"], &["uSrc", "uTexel", "uScale", "uFactor", "uGain"]);
-            let probe_pass = Program::new(gl, crate::gl_util::FULLSCREEN_VS, PROBE_FS, &["aPos"], &["uSrc", "uKeep"]);
+            let probe_pass = Program::new(gl, crate::gl_util::FULLSCREEN_VS, PROBE_FS, &["aPos"], &["uSrc", "uKeep", "uFade"]);
             let reflect = Program::new(gl, REFLECT_VS, REFLECT_FS, &["aPos", "aNormal", "aUv"], &["uSrc", "uScale", "uBoat", "uSheet", "uMapA", "uMapB", "uLook", "uBlur", "uClip", "uDolly", "uFourthWall", "uFourthWallOn"]);
             MaruGl { program, vao, vbo, scene: None, tile: None, scratch: None, probe: None, probe_pass, down, reflect, quad: crate::gl_util::quad(gl) }
         }
@@ -1829,6 +1836,7 @@ impl MaruGl {
                 gl.bind_texture(glow::TEXTURE_2D, Some(scene.tex));
                 gl.uniform_1_i32(self.probe_pass.u("uSrc"), 0);
                 gl.uniform_1_f32(self.probe_pass.u("uKeep"), maru.light[0]);
+                gl.uniform_1_f32(self.probe_pass.u("uFade"), fade);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);

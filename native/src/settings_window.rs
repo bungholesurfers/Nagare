@@ -55,14 +55,15 @@ pub struct Backdrop {
     pub opacity: u8,
 }
 
-/// Its window's attributes: hidden until it is drawn into, centred on the monitor holding `near`, the point on the
-/// screen where they were asked for.
+/// Its window's attributes: hidden until it is shown black (blank.rs), dark-titled, centred on the monitor holding
+/// `near`, the point on the screen where they were asked for.
 fn attributes(event_loop: &ActiveEventLoop, title: &str, near: Option<(i32, i32)>, transparent: bool) -> winit::window::WindowAttributes {
     let mut attributes = Window::default_attributes()
         .with_title(title)
         .with_inner_size(LogicalSize::new(WIDTH, HEIGHT))
         .with_transparent(transparent)
         .with_window_icon(crate::logo::window_icon(32))
+        .with_theme(crate::blank::DARK)
         .with_visible(false);
     // Centred on the monitor where they were asked for (the primary one otherwise), its top kept on the screen.
     let inside = |m: &winit::monitor::MonitorHandle, (x, y): (i32, i32)| {
@@ -105,7 +106,7 @@ impl SettingsWindow {
         let _ = surface.set_swap_interval(context, SwapInterval::DontWait);
         let egui = egui_glow::EguiGlow::new(event_loop, gl, None, Some(window.scale_factor() as f32), true);
         context.make_current(main).map_err(|e| e.to_string())?;
-        window.set_visible(true);
+        crate::blank::show(&window);
         window.focus_window();
         Ok(SettingsWindow { part: Part::Gl { surface, egui }, window, backdrop: None })
     }
@@ -114,7 +115,7 @@ impl SettingsWindow {
     pub fn open_vk(event_loop: &ActiveEventLoop, vk: &crate::vk::VkGfx, title: &str, near: Option<(i32, i32)>) -> Result<Self, String> {
         let window = event_loop.create_window(attributes(event_loop, title, near, true)).map_err(|e| e.to_string())?;
         let part = vk.open_window(event_loop, &window)?;
-        window.set_visible(true);
+        crate::blank::show(&window);
         window.focus_window();
         Ok(SettingsWindow { part: Part::Vk(Box::new(part)), window, backdrop: None })
     }
@@ -123,7 +124,7 @@ impl SettingsWindow {
     pub fn open_soft(event_loop: &ActiveEventLoop, title: &str, near: Option<(i32, i32)>) -> Result<Self, String> {
         let window = event_loop.create_window(attributes(event_loop, title, near, false)).map_err(|e| e.to_string())?;
         let part = crate::softgfx::WindowPart::new(event_loop, &window)?;
-        window.set_visible(true);
+        crate::blank::show(&window);
         window.focus_window();
         Ok(SettingsWindow { part: Part::Soft(Box::new(part)), window, backdrop: None })
     }

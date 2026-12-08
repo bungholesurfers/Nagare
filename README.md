@@ -6,7 +6,7 @@
 
 Nagare (流れ, "a flow") draws the PS3 menu's wave, its sparkles and its backdrop behind your desktop icons, live, at
 the console's own pace, and it gives way to your games and apps when they need the PC. It is written in Rust, and draws
-with Vulkan or OpenGL.
+with Vulkan, Direct3D 12 or OpenGL, or on the CPU.
 
 ### ⬇️ [Download Nagare for Windows](https://github.com/bungholesurfers/Nagare/releases/latest)
 
@@ -44,10 +44,11 @@ was done.
   desktop: click it 9 times in quick succession.
 - **The scene, ported faithfully.** It uses the same wave, sparkles, backdrop, tone curve and glare as the research,
   with the console's own parameter sets through the day, the XMB's start and the music theme.
-- **Three renderers.**
+- **Four renderers.**
   - **Vulkan** (the default, through wgpu) builds the wave on the GPU, in compute passes.
+  - **Direct3D 12** is the same renderer through Direct3D 12, which takes HDR on any display Windows runs in HDR.
   - **OpenGL 3.3** is the original renderer.
-  - **Software** (WARP) is a fallback that leaves the heavy features out.
+  - **Software** is Nagare's own renderer on the CPU: a fallback that needs no GPU and leaves the heavy features out.
 
   If one fails, the next takes over.
 - **Manners.** Nagare limits, pauses or fully stops itself when a game goes full screen, a window is maximized, a
@@ -148,15 +149,26 @@ explains each task.
 
 ## Privacy policy
 
-Nagare will not transfer any information to other networked systems unless you ask it to. Its one use of the network
-is **Software Update**:
+Nagare will not transfer any information to other networked systems unless you ask it to. It uses the network for
+two things, **Software Update** and the firmware's **Download from Sony**.
+
+**Software Update:**
 
 - Nagare asks first, on its first start. Until you answer OK (or close the question), nothing is sent.
 - When on, every day or two it fetches a small text file and, when a newer version is out, that version's signed
   update files from GitHub, over HTTPS. The requests carry nothing about you or your PC, beyond what any download
   shows: GitHub sees your IP address, as described in the
   [GitHub privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
-- You can turn it off at any time in the settings, under *Software Update: Auto-check*.
+- You can turn it off at any time in the settings: **Keep up to date**, in the Software Update row at the top.
+
+**Download from Sony** and **Update from Sony** (the Scene tab's Firmware block) run only when you click them:
+
+- They ask Sony's update server which PS3 system software is current, then download that update file, about
+  206 MB, over plain HTTP, the only way Sony serves it. Sony sees your IP address, and anyone on the way can see
+  that a PS3 update is being downloaded.
+- Before using it, Nagare checks it is the very file Sony published, by its size and SHA-1, and it refuses a version
+  it doesn't know.
+- Either use can go through a SOCKS5 proxy instead (the Network row at the top).
 
 Everything else Nagare does stays on your PC: listening to the music you play (to move the scene), reading which
 media app is playing, watching for full-screen programs, and its settings file.

@@ -487,9 +487,11 @@ impl SplineLayer {
         self.backdrop.settled = true;
     }
 
-    /// Eases the backdrop's next moment in from black: the XMB's start played again.
-    pub fn blacken_backdrop(&mut self) {
-        self.backdrop.black = true;
+    /// The scene started over for the XMB's start played again: the backdrop, auto exposure, the noise and the grain
+    /// start again as at the app's start.
+    pub fn restart(&mut self) {
+        self.backdrop.restart();
+        self.post.restart();
     }
 
     /// The wave's mesh as it was last drawn - its vertex array and index count - for the disco ball's light.
@@ -506,11 +508,6 @@ impl SplineLayer {
     /// at most twice a second.
     pub fn auto_exposure(&mut self, gl: &Gl) -> crate::auto_exposure::Reading {
         self.post.ae.readout(gl)
-    }
-
-    /// Starts AE again from nothing on the next frame.
-    pub fn reset_ae(&mut self) {
-        self.post.ae.fresh = true;
     }
 
     /// Whether the metering overlay wants AE's stages read back (metering.rs), and the last snapshot of them.

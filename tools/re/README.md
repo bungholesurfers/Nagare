@@ -11,6 +11,8 @@ Extracted firmware assets must never be committed.
 | `spu_disasm.py` | Disassembles SPU ELF files (the SPURS tasks inside `lines.qrc`), with Ghidra-style `FUN_`/`LAB_` labels, the quadwords that `lqr`/`lqa` read, and the constants built by `ilhu`/`iohl`. |
 | `spu_cache.py` | Matches RPCS3's SPU program cache (`spu-*.dat`) against an ELF: which of its code actually ran, and with `--since`, which code ran for the first time. |
 | `cgbin.py` | Reads compiled RSX Cg programs (`.vpo`/`.fpo`): parameter tables, register assignments, and the uniform values the XMB set at run time, read from RPCS3's shader cache. `--fc-table` maps the `_fetch_constant(n)` of RPCS3's decompiled fragment programs to those uniforms and literals. |
+| `rsxfp.py` | Disassembles an RSX fragment program (`.fpo`) itself, NV40's instructions with their inline constants, beside `cgbin.py`'s parameter table: how `raf.qrc`'s `sce01.fpo` was read. Prints only. |
+| `rsxvp.py` | Disassembles an RSX vertex program (`.vpo`), NV40's paired vector and scalar operations, its constants named from the parameter table: how `raf.qrc`'s `vert0.vpo` was read. Prints only. |
 | `rrc.py` | Reads RPCS3 RSX frame captures (`captures/*.rrc.gz`, Alt+C in the emulator): the draw calls of one frame, the vertex constants at each draw, and each draw's vertex buffers, decoded to CSV. `frame` lists the draws with their programs, the surface each writes, the textures it reads, its blend and its live uniforms. |
 | `ppu_prx.py` | Loads decrypted PPU modules (PRX or executable), applies PRX relocations, finds the TOC, and disassembles with capstone. Also finds immediates, the code that reaches an address, the callers of each named import, and the variables a module imports and exports. Needs `pip install capstone`. |
 | `whichset.py` | Names the parameter set an RSX capture was taken under, or the pair it was crossfading and how far along, by fitting the backdrop's four corner colours against every `override/`. Reads the particles' live `glare` from the same capture. |
@@ -266,6 +268,33 @@ of the page's, does the same for the wave.
 - **Music.** Getting music into the XMB under RPCS3 needs the media database rebuilt - dropping
   files into `/dev_hdd0/music` leaves them invisible, because nothing scans that folder (RPCS3
   issue #18601; deleting `/dev_hdd0/mms` forces the rebuild).
+
+## Patching a module, and filming it
+
+How `raf.sprx`'s curve was shown as designed beside as shipped. Work in a throwaway copy of RPCS3,
+never one's own install, since the cache below has to be emptied.
+
+- **Patching.** RPCS3's patch engine changes a module as it loads, the file untouched:
+  `patches/patch.yml` (`Version: 1.2`), under the module's hash - `PRX-<base57 of a SHA-1 over its
+  program headers and LOAD segments>-<segment>`, which the log prints (`PRX hash of raf.sprx[0]`)
+  and which names its cache folder - with the address as an offset into that segment, and
+  `config/patch_config.yml` turning it on. A decrypted module put in place of the `.sprx` is
+  refused (`0x80011148`): RPCS3 takes a plain ELF only from a path ending in `.elf`.
+- **The compiled code outlives the patch.** RPCS3 names a PRX's compiled objects by its functions'
+  places and sizes, not their bytes, so after a patch it loads the objects compiled from the
+  unpatched module: the log says *Loaded module* rather than *Compiled module*, and nothing changes.
+  Remove that module's `*.obj.gz` from the cache before each run that turns a patch on or off.
+- **Every frame, in slow motion.** With *Clocks scale* at 20 % and *Vblank rate* at 12 Hz, the guest
+  still sees 60 Hz in its own time, but the host has five times as long for each frame, so none is
+  skipped. The XMB's animations run on guest time, so they are unchanged.
+- **Filming.** A recent ffmpeg's `gfxcapture` (Windows Graphics Capture) takes the game window's
+  own pixels by its handle, whatever covers it:
+  `gfxcapture=hwnd=<h>:capture_cursor=0:crop_left=...,hwdownload,format=bgra,mpdecimate=hi=0:lo=0:frac=0`
+  into FFV1, with `-fps_mode passthrough`. `mpdecimate` at zero drops only exact repeats, so one
+  frame is kept per guest frame. The window has to be the output's size, so use borderless full
+  screen with exclusive full screen off: a framed window is held to the screen's height. RPCS3
+  draws its overlays (shader cache, compiling) into that window, so check the frames around a
+  load. Its own recorder forces the container's default codec and fails on the audio.
 
 ## How the tools were validated
 

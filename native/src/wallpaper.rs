@@ -14,7 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     FillRect, GdiFlush, GetDC, GetMonitorInfoW, GetStockObject, MapWindowPoints, MonitorFromWindow, ReleaseDC, BLACK_BRUSH,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -102,9 +102,10 @@ impl Wallpaper {
             };
             let m = cover_rect(hwnd, span);
             // Hidden until it is behind the icons: a window made visible before SetParent is shown, for a moment, as a
-            // top-level one. Nothing is seen of it before `frame_presented` has its first frame: shown at once, it
-            // covered the desktop for a moment with what it held before any frame - white, as winit's windows paint no
-            // background.
+            // top-level one. Nothing is seen of it before `frame_presented` has its first frame, so the desktop's own
+            // wallpaper stays until the scene is ready, rather than black while the renderer starts. Should anything
+            // of the window show before a frame has reached it, it is black: winit's class paints none of its own, and
+            // blank.rs gives it a black brush.
             let style = (saved.style & !((WS_OVERLAPPEDWINDOW | WS_POPUP | WS_VISIBLE) as isize)) | WS_CHILD as isize;
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             let mut ex_style = saved.ex_style & !(WS_EX_APPWINDOW as isize);
@@ -115,9 +116,9 @@ impl Wallpaper {
                 ex_style |= WS_EX_LAYERED as isize;
             }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-            // Layered, it is shown at once but wholly see-through, and painted black, until its first frame turns it
-            // opaque: should that frame not have reached the screen yet, what shows for a moment is black, as the
-            // scene's start is, rather than white. Otherwise it is shown with its first frame.
+            // Layered, it is shown at once but wholly see-through, and painted black now - not when its WM_PAINT comes
+            // round - until its first frame turns it opaque: should that frame not have reached the screen yet, what
+            // shows for a moment is black, as the scene's start is. Otherwise it is shown with its first frame.
             if saved.layered {
                 SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
             }
@@ -196,6 +197,16 @@ impl Wallpaper {
             refresh_wallpaper();
         }
     }
+
+    /// Takes the window out from behind the icons, hidden, without having the desktop redraw its wallpaper: a window
+    /// replaced there by another that is already shown and covers what it did. Setting the wallpaper again then would
+    /// only have the desktop repaint under the scene, at best.
+    pub fn withdraw(self) {
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            SetParent(self.hwnd, std::ptr::null_mut());
+        }
+    }
 }
 
 /// The screen rectangle a wallpaper window covers: the monitor it is on, or with `span` the virtual screen, every
@@ -250,6 +261,11 @@ pub fn register_hotkey(hwnd: HWND) -> bool {
         SetWindowSubclass(hwnd, Some(subclass), 1, 0);
         RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, b'W' as u32) != 0
     }
+}
+
+/// Lets go of Ctrl+Alt+Shift+W for `hwnd`, so that another window - the one replacing it - can take it.
+pub fn unregister_hotkey(hwnd: HWND) {
+    unsafe { UnregisterHotKey(hwnd, HOTKEY_ID) };
 }
 
 /// Whether the hotkey was pressed since the last call.

@@ -2,7 +2,7 @@
 //! `nagare_scene::firmware::rco_sounds`), played as the console plays them - the cursor's tick as the settings scroll
 //! (at once as a scroll begins, then each uiSoundScrollPt points) and as a tab is picked, the option menu's as the settings open, cancel's as they
 //! close, and the system's ok and no (NG: Japanese English for no good) for what Nagare tells you while they show (the firmware read, an update found or
-//! failed), and no as a tab turns an overlay on (Post the metering, Resources the perf overlay). Nagare ships none: without a firmware it is silent. (The firmware's own `snd_error` is all but empty, so
+//! failed), and ok as a tab turns an overlay on (Post the metering, Resources the perf overlay). Nagare ships none: without a firmware it is silent. (The firmware's own `snd_error` is all but empty, so
 //! an error takes `snd_system_ng`, as the console's notices of failure do.)
 //!
 //! One thread mixes them into a shared-mode WASAPI stream kept a few hundredths of a second ahead (uiSoundLeadMs), so a
@@ -32,7 +32,7 @@ pub enum Ui {
     Done,
     /// A notice of something failed: the system's NG.
     Fail,
-    /// A tab turning its overlay on: the system's NG too.
+    /// A tab turning its overlay on: the system's OK, as a notice of something done.
     Overlay,
 }
 
@@ -44,8 +44,8 @@ impl Ui {
             Ui::Scroll | Ui::Tab => "snd_cursor",
             Ui::Open => "snd_option",
             Ui::Close => "snd_cancel",
-            Ui::Done => "snd_system_ok",
-            Ui::Fail | Ui::Overlay => "snd_system_ng",
+            Ui::Done | Ui::Overlay => "snd_system_ok",
+            Ui::Fail => "snd_system_ng",
         }
     }
 
@@ -98,14 +98,15 @@ static STATE: Mutex<State> = Mutex::new(State {
     mixer: None,
 });
 
-/// The firmware's assets, from the frame loop (None without one, or under a test), and the native settings: uiSounds,
-/// the volumes, the least time between two of a reason's sounds, the points of scrolling per tick, the stillness after
-/// which a scroll ticks at once, how far ahead the stream is kept and how long it stays open in quiet.
-pub fn set(firmware: Option<Arc<Assets>>, n: &nagare_scene::settings::NativeSettings) {
+/// The firmware's assets, from the frame loop (None without one), whether to stay silent (a test, which still shows
+/// the play symbol), and the native settings: uiSounds, the volumes, the least time between two of a reason's sounds,
+/// the points of scrolling per tick, the stillness after which a scroll ticks at once, how far ahead the stream is
+/// kept and how long it stays open in quiet.
+pub fn set(firmware: Option<Arc<Assets>>, silent: bool, n: &nagare_scene::settings::NativeSettings) {
     use nagare_scene::settings::Params;
     if let Ok(mut s) = STATE.lock() {
         s.firmware = firmware;
-        s.on = n.ui_sounds != 0.0 && n.ui_sound_volume > 0.0;
+        s.on = !silent && n.ui_sounds != 0.0 && n.ui_sound_volume > 0.0;
         s.volume = n.ui_sound_volume.max(0.0) as f32;
         for (i, u) in Ui::ALL.iter().enumerate() {
             s.volumes[i] = n.get(u.key()).unwrap_or(1.0).max(0.0) as f32;
@@ -118,7 +119,7 @@ pub fn set(firmware: Option<Arc<Assets>>, n: &nagare_scene::settings::NativeSett
     }
 }
 
-/// The firmware's assets while one is read (not under a test): for the panel's play symbol.
+/// The firmware's assets while one is read: for the panel's play symbol.
 pub fn firmware() -> Option<Arc<Assets>> {
     STATE.lock().ok().and_then(|s| s.firmware.clone())
 }

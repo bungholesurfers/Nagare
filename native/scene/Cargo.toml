@@ -1,9 +1,11 @@
 [package]
 name = "nagare-scene"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Nagare's scene renderer - the wave, particles, backdrop, post-processing and enhancements - as a reusable library on OpenGL and Vulkan, shared by the wallpaper app and other front-ends"
 license = "MIT"
+# Not published: Nagare is shipped as its exes. It also keeps the crate out of its own third-party notices (notices/).
+publish = false
 
 # The renderer and the platform bits its scene modules need (audio, thread placement, perf). It draws with a glow
 # context or a wgpu surface the caller provides; context/window creation (glutin, the wallpaper, the tray, the updater)

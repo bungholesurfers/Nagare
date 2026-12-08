@@ -326,6 +326,11 @@ pub struct VkGfx {
     /// The scene's light map for maru-chan, and the pass that takes it from the frame.
     maru_probe: Program,
     maru_light: Option<Tex>,
+    /// The boot logo's program, made the first time it draws, and its textures at the levels last drawn of them, for
+    /// the scene they were read from (`bootlogo.rs`).
+    logo: Option<Program>,
+    logo_textures: Vec<Option<(Tex, usize)>>,
+    logo_raf: Option<Arc<crate::raf::Raf>>,
     /// The disco ball's programs, its sprites' buffer and the copy of the frame its mirrors show.
     disco_ball: Program,
     disco_sprites: Program,
@@ -338,9 +343,10 @@ pub struct VkGfx {
     sun_glint: Program,
     /// Its glare: the source, the cut, the cells, the streaks and the pass that adds them over the frame, and their
     /// buffers, the cells' apart.
-    sun_glare: [Program; 5],
+    sun_glare: [Program; 7],
     sun_glare_targets: Option<[Tex; 3]>,
-    sun_glare_cells: Option<Tex>,
+    /// The rows, the cells and the coarse level (`sunglint::brightest_sizes`).
+    sun_glare_cells: Option<[Tex; 3]>,
     /// The star glints' sprites and their program; the flakes', made when first they glint.
     sun_stars: Program,
     sun_star_vertices: Option<wgpu::Buffer>,
@@ -391,16 +397,43 @@ pub struct VkGfx {
 /// the driver takes a few tenths of a second to load - while the window and the simulations are made, and handed to
 /// `VkGfx::new` for its first window.
 pub struct Prepared {
+    backend: Backend,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
 
-/// Starts making the GPU's device for the first window, with Vulkan (Metal on macOS).
-pub fn prepare() -> std::thread::JoinHandle<Result<Prepared, String>> {
-    std::thread::spawn(|| {
-        let instance = instance();
+/// The graphics API under wgpu: Vulkan (on macOS, Metal), or Direct3D 12 on Windows - the same renderer, the same
+/// programs, naga translating them for either.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Vulkan,
+    D3d12,
+}
+
+impl Backend {
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            Backend::Vulkan if cfg!(target_os = "macos") => wgpu::Backends::METAL,
+            Backend::Vulkan => wgpu::Backends::VULKAN,
+            Backend::D3d12 => wgpu::Backends::DX12,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Backend::Vulkan if cfg!(target_os = "macos") => "Metal",
+            Backend::Vulkan => "Vulkan",
+            Backend::D3d12 => "Direct3D 12",
+        }
+    }
+}
+
+/// Starts making the GPU's device for the first window, with `backend`.
+pub fn prepare(backend: Backend) -> std::thread::JoinHandle<Result<Prepared, String>> {
+    std::thread::spawn(move || {
+        let instance = instance(backend);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
@@ -409,14 +442,13 @@ pub fn prepare() -> std::thread::JoinHandle<Result<Prepared, String>> {
         }))
         .map_err(|e| e.to_string())?;
         let (device, queue) = device(&adapter)?;
-        Ok(Prepared { instance, adapter, device, queue })
+        Ok(Prepared { backend, instance, adapter, device, queue })
     })
 }
 
-fn instance() -> wgpu::Instance {
-    let backends = if cfg!(target_os = "macos") { wgpu::Backends::METAL } else { wgpu::Backends::VULKAN };
+fn instance(backend: Backend) -> wgpu::Instance {
     wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends,
+        backends: backend.backends(),
         flags: wgpu::InstanceFlags::empty().with_env(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     })
@@ -453,7 +485,7 @@ enum Last {
 }
 
 impl VkGfx {
-    /// Opens the device for `window`, which must outlive it: the GPU's, through Vulkan (Metal on macOS). Every resource
+    /// Opens the device for `window`, which must outlive it: the GPU's, through `backend`. Every resource
     /// is made under an error scope, so that a device that cannot run the programs fails here, for the app to draw with
     /// something else.
     /// `prepared`, from `prepare`, is used where it can draw into the window; otherwise the device is made here.
@@ -461,11 +493,12 @@ impl VkGfx {
         event_loop: &winit::event_loop::ActiveEventLoop,
         window: &Window,
         prepared: Option<Prepared>,
+        backend: Backend,
         hdr: bool,
     ) -> Result<Self, String> {
-        let (instance, prepared) = match prepared {
+        let (instance, prepared) = match prepared.filter(|p| p.backend == backend) {
             Some(p) => (p.instance, Some((p.adapter, p.device, p.queue))),
-            None => (instance(), None),
+            None => (instance(backend), None),
         };
         let target = unsafe { wgpu::SurfaceTargetUnsafe::from_display_and_window(window, window) }.map_err(|e| e.to_string())?;
         let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|e| e.to_string())?;
@@ -478,7 +511,7 @@ impl VkGfx {
                     compatible_surface: Some(&surface),
                     apply_limit_buckets: false,
                 }))
-                .map_err(|e| format!("no Vulkan adapter: {e}"))?;
+                .map_err(|e| format!("no {} adapter: {e}", backend.name()))?;
                 let (device, queue) = device(&adapter)?;
                 (adapter, device, queue)
             }
@@ -502,11 +535,16 @@ impl VkGfx {
             }
         });
         let info = adapter.get_info();
-        let backend = if info.backend == wgpu::Backend::Metal { "Metal" } else { "Vulkan" };
-        let api = format!("{backend} (wgpu 30), {} {}", info.driver, info.driver_info).trim().to_string();
+        let api = format!("{} (wgpu 30), {} {}", backend.name(), info.driver, info.driver_info).trim().to_string();
         let caps = surface.get_capabilities(&adapter);
-        // HDR: the scRGB surface, half floats in linear light, where the driver offers it (it does while Windows runs
-        // the display in HDR, and NVIDIA's Vulkan does besides).
+        if std::env::var_os("NAGARE_DEBUG_CAPS").is_some() {
+            for f in &caps.format_capabilities {
+                eprintln!("surface format {:?}: {:?}", f.format, f.color_spaces);
+            }
+        }
+        // HDR: the scRGB surface, half floats in linear light, where the driver offers it: Direct3D 12's on any display
+        // Windows runs in HDR, a Vulkan driver's perhaps only on the displays it drives (NVIDIA's lists none for a
+        // display another driver presents).
         let hdr_output = hdr
             && caps.format_capabilities.iter().any(|f| f.format == wgpu::TextureFormat::Rgba16Float && f.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR));
         let format = if hdr_output { wgpu::TextureFormat::Rgba16Float } else { surface_format(&caps.formats) };
@@ -554,7 +592,7 @@ impl VkGfx {
             gpu.program(programs::fxaa(), Vertex::Quad),
             (gpu.program(programs::maru_down(), Vertex::Quad), gpu.program(programs::maru_reflect(), Vertex::Wave)),
             gpu.program(programs::maru_probe(), Vertex::Quad),
-            (gpu.program(programs::disco_ball(), Vertex::Quad), gpu.program(programs::disco_sprites(), Vertex::Maru), gpu.program(programs::disco_lit(), Vertex::Wave), gpu.program(programs::disco_gobo(), Vertex::Particles), (gpu.program(programs::sun_glint(), Vertex::Wave), [gpu.program(programs::sun_glare_source(), Vertex::Wave), gpu.program(programs::sun_glare_cut(), Vertex::Quad), gpu.program(programs::sun_glare_cells(), Vertex::Quad), gpu.program(programs::sun_glare_streak(), Vertex::Quad), gpu.program(programs::sun_glare_add(), Vertex::Quad)], gpu.program(programs::sun_stars(), Vertex::Maru))),
+            (gpu.program(programs::disco_ball(), Vertex::Quad), gpu.program(programs::disco_sprites(), Vertex::Maru), gpu.program(programs::disco_lit(), Vertex::Wave), gpu.program(programs::disco_gobo(), Vertex::Particles), (gpu.program(programs::sun_glint(), Vertex::Wave), [gpu.program(programs::sun_glare_source(), Vertex::Wave), gpu.program(programs::sun_glare_cut(), Vertex::Quad), gpu.program(programs::sun_glare_rows(), Vertex::Quad), gpu.program(programs::sun_glare_cells(), Vertex::Quad), gpu.program(programs::sun_glare_coarse(), Vertex::Quad), gpu.program(programs::sun_glare_streak(), Vertex::Quad), gpu.program(programs::sun_glare_add(), Vertex::Quad)], gpu.program(programs::sun_stars(), Vertex::Maru))),
             timed.then(|| Timer::new(&gpu)),
         );
         if let Some(e) = unscope(scoped) {
@@ -591,6 +629,9 @@ impl VkGfx {
             maru_reflect,
             maru_probe,
             maru_light: None,
+            logo: None,
+            logo_textures: Vec::new(),
+            logo_raf: None,
             disco_ball,
             disco_sprites,
             disco_vertices: None,
@@ -770,8 +811,7 @@ impl VkGfx {
                 }
                 if self.sun_glare_targets.is_none() {
                     self.sun_glare_targets = Some(std::array::from_fn(|_| self.gpu.target(w as u32, h as u32, true, Sampling::LINEAR)));
-                    let (cw, ch) = crate::sunglint::cells(w, h);
-                    self.sun_glare_cells = Some(self.gpu.target(cw as u32, ch as u32, true, Sampling::NEAREST));
+                    self.sun_glare_cells = Some(crate::sunglint::brightest_sizes(w, h).map(|(x, y)| self.gpu.target(x as u32, y as u32, true, Sampling::NEAREST)));
                 }
             }
             None => self.release_sun_glare(),
@@ -788,7 +828,7 @@ impl VkGfx {
             }
             self.gpu.queue.write_buffer(self.sun_star_vertices.as_ref().unwrap(), 0, gpu::as_bytes(under.stars));
         }
-        if under.flakes.is_some() && self.sun_flakes.is_none() {
+        if under.flakes.iter().any(Option::is_some) && self.sun_flakes.is_none() {
             self.sun_flakes = Some(self.gpu.program(programs::sun_flakes(), Vertex::Wave));
         }
         let (sun_glint, sun_flakes, sun_stars, sun_glare) = (&self.sun_glint, self.sun_flakes.as_ref(), &self.sun_stars, &self.sun_glare);
@@ -816,7 +856,8 @@ impl VkGfx {
                 scene::set_fourth_wall(&mut p, view.as_ref(), aspect, dolly);
                 gpu.draw(encoder, sun_glint, &p, &Draw { blend: gpu::Blend::Add, geometry: geometry(), ..Draw::quad(screen.target(), &exposure) });
             }
-            if let (Some(flakes), Some(program)) = (&under.flakes, sun_flakes) {
+            // Each layer of the flakes, the mesh again.
+            for (flakes, program) in under.flakes.iter().flatten().filter_map(|f| sun_flakes.map(|p| (f, p))) {
                 let mut p = program.params();
                 for (name, v) in flakes.uniforms(screen.height as f32) {
                     p.f(name, &v);
@@ -837,7 +878,7 @@ impl VkGfx {
             }
             // The glare: its source from the wave's mesh, the cut, the streaks, then the result added.
             if let (Some(glare), Some(targets), Some(cells)) = (&under.glare, glare_targets, glare_cells) {
-                let [source, cut, cell, streak, add] = sun_glare;
+                let [source, cut, rows, cell, coarse, streak, add] = sun_glare;
                 let (w, h) = (targets[0].width, targets[0].height);
                 let texel = [1.0 / w as f32, 1.0 / h as f32];
                 let mut p = source.params();
@@ -854,16 +895,23 @@ impl VkGfx {
                 p.f("uCut", &glare.cut);
                 let from = [("uSrc", &targets[0])];
                 gpu.draw(encoder, cut, &p, &Draw::quad(targets[1].target(), &from));
-                let mut p = cell.params();
-                p.f("uSize", &[w as f32, h as f32]);
-                let from = [("uSrc", &targets[1])];
-                gpu.draw(encoder, cell, &p, &Draw::quad(cells.target(), &from));
+                // The cells' brightest: the rows, the cells, the coarse level.
+                let (cw, ch) = (cells[1].width, cells[1].height);
+                for (i, (program, from)) in [(rows, &targets[1]), (cell, &cells[0]), (coarse, &cells[1])].into_iter().enumerate() {
+                    let mut p = program.params();
+                    if i < 2 {
+                        p.f("uSize", &[w as f32, h as f32]);
+                    } else {
+                        p.f("uCount", &[cw as f32, ch as f32]);
+                    }
+                    gpu.draw(encoder, program, &p, &Draw::quad(cells[i].target(), &[("uSrc", from)]));
+                }
                 let mut p = streak.params();
                 p.f("uTexel", &texel);
                 for (name, v) in glare.streak_uniforms(w as i32, h as i32) {
                     p.f(name, &v);
                 }
-                let from = [("uSrc", &targets[1]), ("uCells", cells)];
+                let from = [("uSrc", &targets[1]), ("uCells", &cells[1]), ("uCoarse", &cells[2])];
                 gpu.draw(encoder, streak, &p, &Draw::quad(targets[2].target(), &from));
                 let mut p = add.params();
                 for (name, v) in expose.uniforms() {
@@ -908,6 +956,50 @@ impl VkGfx {
     /// The canvas's size, as the frame made it.
     pub fn canvas_size(&self) -> Option<(u32, u32)> {
         self.canvas.as_ref().map(|c| (c.width, c.height))
+    }
+
+    /// The boot logo's `frame` of `raf` over the canvas (`bootlogo.rs`): each actor's plane, its texture at the level
+    /// the frame asks for, white blended by `sce01`'s alpha.
+    pub fn draw_boot_logo(&mut self, raf: &Arc<crate::raf::Raf>, frame: &crate::raf::Frame) {
+        if self.logo_raf.as_ref().is_none_or(|r| !Arc::ptr_eq(r, raf)) {
+            self.release_boot_logo();
+            self.logo_textures = (0..raf.textures.len()).map(|_| None).collect();
+            self.logo_raf = Some(raf.clone());
+        }
+        if self.logo.is_none() {
+            self.logo = Some(self.gpu.program(programs::boot_logo(), Vertex::Quad));
+        }
+        let repeat = Sampling { linear: true, repeat_u: true, repeat_v: true };
+        for d in &frame.draws {
+            let held = &mut self.logo_textures[d.texture];
+            if held.as_ref().is_none_or(|(_, level)| *level != d.level) {
+                if let Some((t, _)) = held.take() {
+                    self.gpu.release(t);
+                }
+                let level = &raf.textures[d.texture].levels[d.level];
+                let format = if level.channels == 4 { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::R8Unorm };
+                *held = Some((self.gpu.texture(level.width as u32, level.height as u32, format, repeat, Some(&level.texels)), d.level));
+            }
+        }
+        let (Some(encoder), Some(canvas), Some(program)) = (self.encoder.as_mut(), self.canvas.as_ref(), self.logo.as_ref()) else { return };
+        for d in &frame.draws {
+            let Some((tex, _)) = &self.logo_textures[d.texture] else { continue };
+            let mut p = program.params();
+            for (name, v) in crate::bootlogo::uniforms(frame, d) {
+                p.f(name, if name == "uAlpha" || name == "uRgba" { &v[..1] } else { &v });
+            }
+            let textures = [("uColorMap", tex)];
+            let draw = Draw { blend: gpu::Blend::Alpha, ..Draw::quad(canvas.target(), &textures) };
+            self.gpu.draw(encoder, program, &p, &draw);
+        }
+    }
+
+    /// Frees the boot logo's textures, while nothing plays.
+    pub fn release_boot_logo(&mut self) {
+        for (t, _) in self.logo_textures.drain(..).flatten() {
+            self.gpu.release(t);
+        }
+        self.logo_raf = None;
     }
 
     /// The 4th Wall tab's wireframe over the canvas (`scene::Scene::draw_wireframe`).
@@ -982,6 +1074,7 @@ impl VkGfx {
             );
             let mut p = self.maru_probe.params();
             p.f("uKeep", &[maru.light[0]]);
+            p.f("uFade", &[fade]);
             let source = [("uSrc", scene)];
             self.gpu.draw(encoder, &self.maru_probe, &p, &Draw { blend: gpu::Blend::Alpha, ..Draw::quad(light.target(), &source) });
         }
@@ -1100,8 +1193,10 @@ impl VkGfx {
                 self.gpu.release(t);
             }
         }
-        if let Some(t) = self.sun_glare_cells.take() {
-            self.gpu.release(t);
+        if let Some(targets) = self.sun_glare_cells.take() {
+            for t in targets {
+                self.gpu.release(t);
+            }
         }
     }
 
@@ -1254,19 +1349,15 @@ impl VkGfx {
         self.scene.take_snapshot()
     }
 
-    /// Starts AE again from nothing on the next frame.
-    pub fn reset_ae(&mut self) {
-        self.scene.reset_ae();
-    }
-
     /// Shows the backdrop's first moment at once: this renderer takes over from another.
     pub fn settle_backdrop(&mut self) {
         self.scene.settle_backdrop();
     }
 
-    /// Eases the backdrop's next moment in from black: the XMB's start played again.
-    pub fn blacken_backdrop(&mut self) {
-        self.scene.blacken_backdrop();
+    /// The scene started over for the XMB's start played again: the backdrop, auto exposure, the noise and the grain
+    /// start again as at the app's start.
+    pub fn restart(&mut self) {
+        self.scene.restart();
     }
 
     /// Copies the frame drawn so far and blurs it, as far as `radius` pixels reach.
@@ -1312,9 +1403,12 @@ impl VkGfx {
     pub fn present(&mut self, shot: Option<&std::path::Path>, sharpen: Option<(f32, f32)>, fxaa: Option<(f32, f32)>, hdr: Option<crate::hdr::Hdr>, stretch: bool) -> Result<(), String> {
         let Some(mut encoder) = self.encoder.take() else { return Ok(()) };
         let (out_mode, out_scale, range) = hdr.map_or((0, 1.0, 1.0), |h| (h.out_mode(), h.out_scale(), h.range()));
+        let [hi_knee, hi_pow, hi_top] = hdr.map_or([0.0; 3], |h| h.highlights());
         self.ui_scale = hdr.map_or(1.0, |h| h.white_nits / crate::hdr::SCRGB_WHITE_NITS);
-        let shot = if shot.is_some() && self.hdr_output {
-            eprintln!("--shot: no shot under HDR output, the frame being half floats");
+        // Under HDR output the shot is the frame's half floats, as the display is sent them (`save`): it can only be
+        // copied from the screen.
+        let shot = if shot.is_some() && self.hdr_output && !self.copyable {
+            eprintln!("--shot: no shot under HDR output, the screen's frames not being copyable here");
             None
         } else {
             shot
@@ -1383,7 +1477,7 @@ impl VkGfx {
                     p.f("uSteps", &[steps]);
                     p.f("uSubpix", &[subpix]);
                     p.i("uOutMode", &[out_mode]);
-                    p.f("uOutScale", &[out_scale]);
+                    p.f("uOutScale", &[out_scale]); p.f("uHiKnee", &[hi_knee]).f("uHiPow", &[hi_pow]).f("uHiTop", &[hi_top]);
                     let textures = [("uSrc", canvas)];
                     self.gpu.draw(&mut encoder, &self.fxaa, &p, &Draw { viewport, clear: fitted.then_some([0.0, 0.0, 0.0, 1.0]), ..Draw::quad(target, &textures) });
                 }
@@ -1397,7 +1491,7 @@ impl VkGfx {
                     p.f("uPeak", &[peak]);
                     p.f("uStrength", &[strength]);
                     p.i("uOutMode", &[out_mode]);
-                    p.f("uOutScale", &[out_scale]);
+                    p.f("uOutScale", &[out_scale]); p.f("uHiKnee", &[hi_knee]).f("uHiPow", &[hi_pow]).f("uHiTop", &[hi_top]);
                     p.f("uOutRange", &[range]);
                     let textures = [("uSrc", canvas)];
                     self.gpu.draw(&mut encoder, &self.sharpen, &p, &Draw { viewport, clear: fitted.then_some([0.0, 0.0, 0.0, 1.0]), ..Draw::quad(target, &textures) });
@@ -1408,7 +1502,7 @@ impl VkGfx {
                     }
                     let mut p = self.present.params();
                     p.i("uOutMode", &[out_mode]);
-                    p.f("uOutScale", &[out_scale]);
+                    p.f("uOutScale", &[out_scale]); p.f("uHiKnee", &[hi_knee]).f("uHiPow", &[hi_pow]).f("uHiTop", &[hi_top]);
                     let textures = [("uSrc", canvas)];
                     self.gpu.draw(&mut encoder, &self.present, &p, &Draw { viewport, clear: fitted.then_some([0.0, 0.0, 0.0, 1.0]), ..Draw::quad(target, &textures) });
                 }
@@ -1489,7 +1583,8 @@ impl VkGfx {
     /// Copies `texture` into a buffer that can be read, rows padded to 256 bytes.
     fn copy_out(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> (wgpu::Buffer, u32, u32, u32) {
         let (width, height) = (texture.width(), texture.height());
-        let padded = (width * 4).div_ceil(256) * 256;
+        let bytes = if texture.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+        let padded = (width * bytes).div_ceil(256) * 256;
         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shot"),
             size: (padded * height) as u64,
@@ -1508,7 +1603,8 @@ impl VkGfx {
     }
 
     /// Waits for a copy and writes it as an opaque PNG: the screen's, its rows from the top, in its own channel order,
-    /// or the canvas's, GL's way round.
+    /// or the canvas's, GL's way round. Under HDR output the screen holds scRGB's half floats, which a PNG cannot: they
+    /// go to a PFM beside it instead (`path` with .pfm), linear light as the display is sent it, 1.0 being 80 nits.
     fn save(&self, buffer: &wgpu::Buffer, width: u32, height: u32, padded: u32, path: &std::path::Path, from_screen: bool) -> Result<(), String> {
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1518,6 +1614,22 @@ impl VkGfx {
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+        if from_screen && self.config.format == wgpu::TextureFormat::Rgba16Float {
+            // PFM: a header, then the rows from the bottom, each pixel three little-endian f32s.
+            let mut pfm = format!("PF\n{width} {height}\n-1.0\n").into_bytes();
+            for row in (0..height).rev() {
+                let line = &data[(row * padded) as usize..(row * padded + width * 8) as usize];
+                for p in line.as_chunks::<8>().0 {
+                    for c in 0..3 {
+                        pfm.extend_from_slice(&half_to_f32(u16::from_le_bytes([p[2 * c], p[2 * c + 1]])).to_le_bytes());
+                    }
+                }
+            }
+            drop(data);
+            buffer.unmap();
+            let path = path.with_extension("pfm");
+            return std::fs::write(&path, pfm).map_err(|e| format!("{}: {e}", path.display()));
+        }
         let bgra = from_screen && matches!(self.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
         let mut image = Vec::with_capacity((width * height * 4) as usize);
         for r in 0..height {
@@ -1747,5 +1859,17 @@ impl VkWindow {
             self.config.height = height;
             self.surface.configure(&gpu.device, &self.config);
         }
+    }
+}
+
+/// An IEEE half float's bits as an f32: the HDR shot's.
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => frac * (2.0f32).powi(-24),
+        31 => if frac == 0.0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + frac / 1024.0) * (2.0f32).powi(exp - 15),
     }
 }

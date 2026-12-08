@@ -277,7 +277,8 @@ class Capture:
                            'vp_start': vp_start, 'fp': fp, 'arrays': dict(arrays),
                            'formats': dict(formats), 'divider_op': divider_op,
                            'primitive': primitive, 'ranges': ranges,
-                           'indexed': bool(indexed), 'regs': dict(regs), 'inline': dict(inline)}
+                           'indexed': bool(indexed), 'regs': dict(regs), 'inline': dict(inline),
+                           'index_ranges': list(indexed), 'index_address': index_address, 'index_dma': index_dma}
                     count += 1
             elif reg == DRAW_ARRAYS and in_draw:
                 ranges.append((value & 0xffffff, (value >> 24) + 1))

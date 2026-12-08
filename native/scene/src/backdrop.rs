@@ -313,7 +313,7 @@ pub struct Backdrop {
     snapshot: Option<Target>,
     /// Shows the first moment at once, without easing it in from black: for a renderer that takes over from another.
     pub settled: bool,
-    /// Eases the next moment in from black, as at the app's start: the XMB's start played again.
+    /// Clears the buffer to black before the next ease, as at the app's start (`restart`).
     pub black: bool,
 }
 
@@ -351,6 +351,13 @@ impl Backdrop {
             settled: false,
             black: false,
         }
+    }
+
+    /// Starts again as at the app's start - no moment had, the first eased in from black: the scene started over for
+    /// the XMB's start played again.
+    pub fn restart(&mut self) {
+        self.state = State { shader: 0, date: None, serial: None, timer: 0.0, fade: 0.0, ease: Ease::Smooth };
+        self.black = true;
     }
 
     fn copy_from(&self, gl: &Gl, src: glow::Texture) {

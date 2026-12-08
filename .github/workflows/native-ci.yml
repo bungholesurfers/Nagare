@@ -1,6 +1,6 @@
 # Builds Nagare (native/) on every push and pull request that touches it: clippy for Windows, Linux and macOS, the
-# tests, and a plain release build, whose exes are kept as the run's artifact for trying out. Releases, built with
-# PGO and packaged, are native-release.yml's.
+# tests, a plain release build and its installer, which are kept as the run's artifact for trying out. Releases, built
+# with PGO and packaged, are native-release.yml's.
 name: Native CI
 
 on:
@@ -24,22 +24,41 @@ concurrency:
 
 defaults:
   run:
+    shell: pwsh
     working-directory: native
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 120
     steps:
+      # No token kept in .git/config, where every build script and proc macro of the job could read it.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      # rust-toolchain.toml names the compiler and its components; `rustup install` installs them.
+      # rust-toolchain.toml names the compiler, its components and the other platforms' targets; `rustup install`
+      # installs them. Each command's failure is its own: a step otherwise fails only on its last one's.
       - name: Toolchain
         run: |
           rustup install
+          if ($LASTEXITCODE -ne 0) { throw 'rustup could not install the toolchain rust-toolchain.toml names' }
           rustup show active-toolchain
-          rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      # Both workspaces build what their Cargo.lock says, or fail here: never a lock file brought up to date on the runner.
+      - name: Lock files
+        run: |
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock is not up to date with Cargo.toml' }
+          cargo metadata --locked --format-version 1 --manifest-path xtask/Cargo.toml | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'xtask/Cargo.lock is not up to date with its Cargo.toml' }
+
+      # The third-party notices that ship beside the exes, made from Cargo.lock as it is (cargo xtask notices makes them).
+      - name: Third-party notices
+        run: cargo xtask notices --check
+
+      # v2.9.3, pinned by its commit: a third party's action runs with the job's token.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: native
 
@@ -59,11 +78,32 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # The installer too, so that a change to it fails here rather than at a release. The runner's Inno Setup if it is
+      # 6.7.0 or later, which the installer's script wants, else Chocolatey's.
+      - name: Inno Setup
+        run: |
+          # Inno Setup's exes carry no version; its uninstall key does.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $key = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction SilentlyContinue
+          $have = [version]'0.0'
+          if (-not ((Test-Path $iscc) -and $key -and [version]::TryParse($key.DisplayVersion, [ref]$have) -and $have -ge [version]'6.7.0')) {
+            choco upgrade innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6.7.0 or later could not be installed' }
+          }
+
+      - name: Package
+        run: cargo xtask installer --no-build
+
+      # The exes, the installer, the licence and the third-party notices, side by side.
+      - name: Collect
+        run: |
+          New-Item -ItemType Directory -Force target\ci | Out-Null
+          Copy-Item target\release\nagare.exe, target\release\nagare-watchdog.exe, target\release\nagare-customize.exe, target\installer\nagare-setup-*.exe target\ci
+          Copy-Item ..\LICENSE target\ci\LICENSE.txt
+          Copy-Item notices\THIRD-PARTY-NOTICES.txt target\ci
+
       - uses: actions/upload-artifact@v7
         with:
           name: nagare-${{ github.sha }}
-          path: |
-            native/target/release/nagare.exe
-            native/target/release/nagare-watchdog.exe
-            native/target/release/nagare-customize.exe
+          path: native/target/ci/*
           if-no-files-found: error

@@ -40,9 +40,9 @@ pub struct Extra {
 }
 
 /// Its window's attributes: over the whole of `monitor`, without a frame and hidden until it is behind the icons; or,
-/// pretended, a 16:9 window with a frame, shown at once.
+/// pretended, a 16:9 window with a frame, made hidden too and shown black at once (`shown`, blank.rs).
 pub fn attributes(monitor: Option<&MonitorHandle>) -> WindowAttributes {
-    let base = Window::default_attributes().with_window_icon(crate::logo::window_icon(32));
+    let base = Window::default_attributes().with_window_icon(crate::logo::window_icon(32)).with_theme(crate::blank::DARK);
     match monitor {
         Some(m) => base
             .with_title(format!("{} - another monitor", crate::PRODUCT))
@@ -51,7 +51,15 @@ pub fn attributes(monitor: Option<&MonitorHandle>) -> WindowAttributes {
             .with_decorations(false)
             .with_resizable(false)
             .with_visible(false),
-        None => base.with_title(format!("{} - a pretended monitor", crate::PRODUCT)).with_inner_size(LogicalSize::new(960.0, 540.0)).with_visible(true),
+        None => base.with_title(format!("{} - a pretended monitor", crate::PRODUCT)).with_inner_size(LogicalSize::new(960.0, 540.0)).with_visible(false),
+    }
+}
+
+/// A new window black before anything is drawn into it, and the pretended monitor's (no `monitor`) shown so.
+fn shown(window: &Window, monitor: Option<&MonitorHandle>) {
+    crate::blank::prepare(window);
+    if monitor.is_none() {
+        crate::blank::show(window);
     }
 }
 
@@ -66,6 +74,7 @@ impl Extra {
         monitor: Option<&MonitorHandle>,
     ) -> Result<Self, String> {
         let window = glutin_winit::finalize_window(event_loop, attributes(monitor), config).map_err(|e| e.to_string())?;
+        shown(&window, monitor);
         let surface_attributes = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
         let surface = unsafe { config.display().create_window_surface(config, &surface_attributes) }.map_err(|e| e.to_string())?;
         // Its swaps must not wait for the display: the scene's already do.
@@ -87,6 +96,7 @@ impl Extra {
     /// Opens one on the scene's Vulkan device.
     pub fn open_vk(event_loop: &ActiveEventLoop, vk: &crate::vk::VkGfx, monitor: Option<&MonitorHandle>) -> Result<Self, String> {
         let window = event_loop.create_window(attributes(monitor)).map_err(|e| e.to_string())?;
+        shown(&window, monitor);
         let part = vk.open_extra(event_loop, &window)?;
         Ok(Extra {
             part: Part::Vk(Box::new(part)),

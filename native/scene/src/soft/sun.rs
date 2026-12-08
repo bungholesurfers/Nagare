@@ -494,6 +494,8 @@ pub struct FlakeLook {
     colour: V3,
     stray: f32,
     sun: V3,
+    /// The layer's seed in its cells' hash (`FLAKE_LAYER_SEED` times the layer).
+    seed: u32,
 }
 
 impl FlakeLook {
@@ -507,6 +509,7 @@ impl FlakeLook {
             colour: f.colour,
             stray: f.stray,
             sun,
+            seed: f.layer.wrapping_mul(crate::sunglint::FLAKE_LAYER_SEED),
         }
     }
 
@@ -538,7 +541,7 @@ impl FlakeLook {
         let g = [sheet[0] * cells, sheet[1] * cells];
         let cell = [fm::floor(g[0]), fm::floor(g[1])];
         let f = [g[0] - cell[0], g[1] - cell[1]];
-        let hh = bits(cell[0] as u32 ^ bits(cell[1] as u32 ^ bits(cells as u32)));
+        let hh = bits(cell[0] as u32 ^ bits(cell[1] as u32 ^ bits((cells as u32).wrapping_add(self.seed))));
         let i = bits(hh.wrapping_add(1));
         let r = [(hh & 0xffff) as f32, (hh >> 16) as f32, (i & 0xffff) as f32, (i >> 16) as f32].map(|x| x / 65535.0);
         let w = fract(r[2] * 5.3 + r[3] * 9.7) - 0.5;

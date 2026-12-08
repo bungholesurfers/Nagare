@@ -82,8 +82,13 @@ cargo xtask shots ../re-work/shots/v0.1.6 --exe PATH/TO/0.1.6/nagare.exe
 
 # any time after
 cargo xtask shots ../re-work/shots/console --console-look
-cargo xtask compare ../re-work/shots/v0.1.6 ../re-work/shots/console   # want: all 20 the same
+cargo xtask compare ../re-work/shots/v0.1.6 ../re-work/shots/console   # want: all the same but one
 ```
+
+One shot differs, by a fix: `vk-season-6`, shot while the scene fades in, differs at maru-chan and its
+smoke alone. 0.1.6 faded the boat's glass twice - what it showed of the faded scene behind, faded again -
+and lit its paint by a light map of the faded frame, faded again too, so that a fading scene left the
+boat a dark cut-out; now it fades with the scene once. The other 19 are the same to the byte.
 
 `--console-look` sets back every default changed since 0.1.6 and switches off every enhancement added
 since (`CONSOLE_LOOK` in `xtask/src/main.rs`). A new setting that changes the look by default adds its
@@ -142,7 +147,10 @@ wise, because these are out of scope for `--test`:
 
 Handy one-offs for eyeballing a specific moment (not part of the matrix):
 `--shot SEC=FILE`, `--set KEY=VALUE`, `--set-at SEC:KEY=VALUE`, `--report FILE`, `--exit-after SEC`,
-`--window` to watch it live, `--perf-overlay 2` for per-stage costs.
+`--window` to watch it live, `--perf-overlay 2` for per-stage costs. Their times are the run's: the scene's own clock
+starts again with the XMB's start played again, which a test shows only when asked (`--set epilepsyWarning=1`, or
+`--first-start`, whose benchmark runs by the wall clock). The start played again is the start without the warning to
+the byte: with the warning before the start, a shot at 4.75 + t s equals one at t s with `--set epilepsyWarning=0`.
 
 ---
 

@@ -39,7 +39,7 @@ pub struct Backdrop {
     snapshot: Vec<[f32; 4]>,
     /// Shows the first moment at once: this renderer takes over from another.
     pub settled: bool,
-    /// Eases the next moment in from black: the XMB's start played again.
+    /// Clears the buffer to black before the next ease, as at the app's start (`restart`).
     pub black: bool,
 }
 
@@ -181,6 +181,12 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 impl Backdrop {
+    /// `backdrop.rs`'s: starts again as at the app's start, no moment had and the first eased in from black.
+    pub fn restart(&mut self) {
+        (self.shader, self.date, self.serial, self.timer, self.fade, self.ease) = (0, None, None, 0.0, 0.0, Ease::Smooth);
+        self.black = true;
+    }
+
     /// Draws the backdrop `dt_sec` after the last frame, at the last `moment` handed over: `backdrop.rs`'s draw.
     pub fn draw(&mut self, s: &WaveSettings, moment: &Moment, dt_sec: f64) {
         let shader = if s.colour_shader.round() == 1.0 { 1 } else { 0 };

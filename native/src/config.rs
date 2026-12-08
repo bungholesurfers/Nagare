@@ -92,11 +92,32 @@ pub fn load() -> Result<Option<Value>, String> {
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     match serde_json::from_str(&text) {
-        Ok(v) => Ok(Some(v)),
+        Ok(mut v) => {
+            carry_over(&mut v);
+            Ok(Some(v))
+        }
         Err(e) => {
             let _ = std::fs::rename(&path, path.with_extension("json.bad"));
             Err(format!("{}: {e}; moved aside to {FILE}.bad", path.display()))
         }
+    }
+}
+
+/// Carries an older config's choices over to the settings that have taken their place. Before 0.3.0 the flakes were
+/// one layer, and sunFlakes at 0 meant none; now each of three layers has its switch, the second and third on by
+/// default, so such a config has each switch the config does not already set turned off: no flakes, as before. Only
+/// a config from before 0.3.0 is carried over - one that does not say which version wrote it (`writtenBy`, which every
+/// save since writes): sunFlakes at 0 is now layer 1's brightness alone, and must not turn the others off.
+fn carry_over(v: &mut Value) {
+    if v.get("writtenBy").is_some() {
+        return;
+    }
+    let Some(changed) = v.get_mut("native").and_then(|n| n.get_mut("changed")).and_then(Value::as_object_mut) else { return };
+    if changed.get("sunFlakes").and_then(Value::as_f64) != Some(0.0) {
+        return;
+    }
+    for key in ["sunFlakeLayer1", "sunFlakeLayer2", "sunFlakeLayer3"] {
+        changed.entry(key).or_insert(Value::from(0.0));
     }
 }
 

@@ -2,6 +2,14 @@
 # `cargo xtask pgo`, since the training draws the scene and wants a GPU), packaged by Inno Setup. A tag v* makes a
 # draft GitHub release of it; run by hand, it leaves the files as the run's artifact. The files are not code-signed
 # (Windows' Authenticode); Software Update's own signature is the manifest's, below.
+#
+# Four jobs, so that what can write to the repository, or see the release key, runs nothing it builds:
+# - check: `cargo xtask check` on the very commit (CI runs it too, but on pushes to main, and a tag doesn't wait for that).
+# - build, beside it: the release, packaged. Read-only, and its checkout keeps no token.
+# - sign, for a tag: Software Update's manifest, signed with the release key, which only this job is given. It builds
+#   its own signer, nagare-release (native/release/): the updater's signing code and the crates it needs, nothing of
+#   the rest's build code.
+# - draft, for a tag, once all three have passed: the draft release, the one job that may write.
 name: Native release
 
 on:
@@ -10,7 +18,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# One release run for a ref at a time: a second waits for the first rather than cancelling it.
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -18,16 +31,45 @@ defaults:
     working-directory: native
 
 jobs:
-  release:
-    runs-on: windows-latest
+  # What CI does: clippy for the three platforms and for xtask, and the tests.
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
+      # rust-toolchain.toml names the compiler, its components and the other platforms' targets. Each command's failure
+      # is its own: a step otherwise fails only on its last one's.
       - name: Toolchain
         run: |
           rustup install
+          if ($LASTEXITCODE -ne 0) { throw 'rustup could not install the toolchain rust-toolchain.toml names' }
           rustup show active-toolchain
 
+      # Both workspaces build what their Cargo.lock says, or fail here: never a lock file brought up to date on the runner.
+      - name: Lock files
+        run: |
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock is not up to date with Cargo.toml' }
+          cargo metadata --locked --format-version 1 --manifest-path xtask/Cargo.toml | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'xtask/Cargo.lock is not up to date with its Cargo.toml' }
+
+      - name: Check
+        run: cargo xtask check
+
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # First, as it's the quickest to fail: the version, which a tag must name.
       - name: Version
         id: version
         run: |
@@ -37,34 +79,51 @@ jobs:
             throw "the tag $env:GITHUB_REF_NAME does not match Cargo.toml's version $v"
           }
 
+      # rust-toolchain.toml pins the compiler: a PGO profile only fits the one that recorded it.
+      - name: Toolchain
+        run: |
+          rustup install
+          if ($LASTEXITCODE -ne 0) { throw 'rustup could not install the toolchain rust-toolchain.toml names' }
+          rustup show active-toolchain
+
+      - name: Lock files
+        run: |
+          cargo metadata --locked --format-version 1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo.lock is not up to date with Cargo.toml' }
+          cargo metadata --locked --format-version 1 --manifest-path xtask/Cargo.toml | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'xtask/Cargo.lock is not up to date with its Cargo.toml' }
+
+      # The runner's own if it is 6.7.0 or later, which the installer's script wants, else Chocolatey's.
       - name: Inno Setup
         run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          # Inno Setup's exes carry no version; its uninstall key does.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          $key = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction SilentlyContinue
+          $have = [version]'0.0'
+          if (-not ((Test-Path $iscc) -and $key -and [version]::TryParse($key.DisplayVersion, [ref]$have) -and $have -ge [version]'6.7.0')) {
+            choco upgrade innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6.7.0 or later could not be installed' }
+          }
 
-      # Fat LTO over one codegen unit, optimised with the kept profile; no training here.
+      # Fat LTO over one codegen unit, optimised with the kept profile; no training here. It warns, on the run, when the
+      # profile was recorded from other code than this (cargo xtask pgo-check).
       - name: Build (PGO)
         run: cargo xtask pgo-build
 
       - name: Package
         run: cargo xtask installer --no-build
 
-      # The installer, the two exes zipped for those who would rather not install, and Software Update's manifest of
-      # the installer, signed with the release key (src/signing.rs). Without the secret NAGARE_UPDATE_KEY the release
-      # has no manifest, and no copy of Nagare updates to it by itself.
+      # The installer, and the two exes zipped for those who would rather not install, with the licence the installer
+      # puts beside them.
       - name: Collect
-        env:
-          NAGARE_UPDATE_KEY: ${{ secrets.NAGARE_UPDATE_KEY }}
         run: |
           $v = '${{ steps.version.outputs.value }}'
-          New-Item -ItemType Directory -Force target\out | Out-Null
+          New-Item -ItemType Directory -Force target\out, target\portable | Out-Null
           Copy-Item "target\installer\nagare-setup-$v.exe" target\out
-          Compress-Archive -Path target\release\nagare.exe, target\release\nagare-watchdog.exe -DestinationPath "target\out\nagare-portable-$v.zip" -Force
-          if ($env:NAGARE_UPDATE_KEY) {
-            .\target\release\nagare-release.exe manifest "target\out\nagare-setup-$v.exe" $v target\out
-            if ($LASTEXITCODE -ne 0) { throw 'the update manifest failed' }
-          } else {
-            Write-Warning 'NAGARE_UPDATE_KEY is not set: this release has no update manifest, so nothing updates to it by itself'
-          }
+          Copy-Item target\release\nagare.exe, target\release\nagare-watchdog.exe target\portable
+          Copy-Item ..\LICENSE target\portable\LICENSE.txt
+          Copy-Item notices\THIRD-PARTY-NOTICES.txt target\portable
+          Compress-Archive -Path target\portable\* -DestinationPath "target\out\nagare-portable-$v.zip" -Force
           $sums = Get-ChildItem target\out | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name }
           $sums | Set-Content target\out\SHA256SUMS.txt -Encoding ascii
           $sums
@@ -75,15 +134,110 @@ jobs:
           path: native/target/out/*
           if-no-files-found: error
 
+      # The debug symbols of what ships, kept for reading a crash from this very build.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ steps.version.outputs.value }}
+          path: |
+            native/target/release/nagare.pdb
+            native/target/release/nagare_watchdog.pdb
+          if-no-files-found: warn
+          retention-days: 90
+
+  # Software Update's manifest of the installer, signed with the release key (native/src/signing.rs), for a tag alone. The
+  # key is the release environment's: on GitHub, Settings > Environments > release, deploying from v* tags only, with the
+  # secret NAGARE_UPDATE_KEY in it, and only this job can see it. Without the secret the release has no manifest, and no
+  # copy of Nagare updates to it by itself.
+  sign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup install
+          if ($LASTEXITCODE -ne 0) { throw 'rustup could not install the toolchain rust-toolchain.toml names' }
+          rustup show active-toolchain
+
+      # nagare-release alone (native/release/Cargo.toml says what that is), as Cargo.lock has it, before the key is
+      # given to anything.
+      - name: Signer
+        run: |
+          cargo build --release --locked -p nagare-release
+          if ($LASTEXITCODE -ne 0) { throw 'the signer did not build' }
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: nagare-${{ needs.build.outputs.version }}
+          path: native/target/out
+
+      # The manifest carries the release's highlights, .github/whats-new.md's, which the update card shows.
+      - name: Sign
+        env:
+          NAGARE_UPDATE_KEY: ${{ secrets.NAGARE_UPDATE_KEY }}
+        run: |
+          $v = '${{ needs.build.outputs.version }}'
+          New-Item -ItemType Directory -Force target\manifest | Out-Null
+          if ($env:NAGARE_UPDATE_KEY) {
+            .\target\release\nagare-release.exe manifest "target\out\nagare-setup-$v.exe" $v target\manifest ..\.github\whats-new.md
+            if ($LASTEXITCODE -ne 0) { throw 'the update manifest failed' }
+          } else {
+            throw 'NAGARE_UPDATE_KEY is not set (the release environment''s secret): a release without its manifest would update no one'
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nagare-${{ needs.build.outputs.version }}-manifest
+          path: native/target/manifest/*
+          if-no-files-found: ignore
+
+  # The draft release, once the check, the build and the signing have all passed: the only job that can write to the
+  # repository, and it runs nothing that was built. Its body is .github/release-notes.md, its placeholders filled in
+  # (the download links up top), then .github/whats-new.md, the release's own notes, with GitHub's generated list of
+  # changes after it.
+  draft:
+    needs: [check, build, sign]
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+
+      # The build's files and the manifest, if there is one, together.
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: nagare-${{ needs.build.outputs.version }}*
+          path: target/out
+          merge-multiple: true
+
       - name: Draft the release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        # The body is .github/release-notes.md, its placeholders filled in - the download links up top - with GitHub's
-        # generated list of changes after it.
+          GH_REPO: ${{ github.repository }}
         run: |
-          $v = '${{ steps.version.outputs.value }}'
+          $v = '${{ needs.build.outputs.version }}'
+          $sums = Get-ChildItem target\out | Where-Object Name -ne 'SHA256SUMS.txt' | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name }
+          $sums | Set-Content target\out\SHA256SUMS.txt -Encoding ascii
+          $sums
           $signed = 'Not code-signed yet: SmartScreen may warn about the download. Choose More info > Run anyway.'
-          $notes = (Get-Content ..\.github\release-notes.md -Raw).Replace('{{REPO}}', $env:GITHUB_REPOSITORY).Replace('{{TAG}}', $env:GITHUB_REF_NAME).Replace('{{VERSION}}', $v).Replace('{{SIGNED}}', $signed)
+          $new = (Get-Content .github\whats-new.md -Raw) -replace '(?s)<!--.*?-->\s*', ''
+          $notes = (Get-Content .github\release-notes.md -Raw).Replace('{{REPO}}', $env:GITHUB_REPOSITORY).Replace('{{TAG}}', $env:GITHUB_REF_NAME).Replace('{{VERSION}}', $v).Replace('{{SIGNED}}', $signed)
+          $notes = $notes.TrimEnd() + "`n`n## What's new in $v`n`n" + $new
           $notes | Set-Content target\release-notes.md -Encoding utf8
           gh release create $env:GITHUB_REF_NAME (Get-ChildItem target\out).FullName --draft --title "Nagare $v" --notes-file target\release-notes.md --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'the draft release could not be made' }

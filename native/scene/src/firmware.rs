@@ -11,6 +11,9 @@
 //! - `data/font`'s Rodin, the XMB's own typeface (`SCE-PS3-RD-*`), in regular, bold and light, each with its LATIN2
 //!   for the rest of Latin: the panel, the epilepsy warning and the benchmark are set in it while `firmwareFonts` is
 //!   on (`font_family`). It is licensed to Sony, so it stays the user's own: read here, never handed on.
+//! - `vsh/resource/coldboot.raf`, the boot logo - its scene, its textures and its script - which `raf.rs` plays over
+//!   the XMB's start as the console does, while `firmwareBootLogo` is on (`Active::boot_logo`). Its script is run
+//!   through once as the firmware is read, so that one the player cannot play is left out then.
 //!
 //! The app copies what it reads (`USED`, `import`) out of the user's RPCS3 into a folder of its own, in the firmware's
 //! own layout, and reads it from there. `find` looks where RPCS3 is usually unpacked or installed; `open` takes an
@@ -42,6 +45,8 @@ pub struct Assets {
     pub sounds: Vec<(String, Arc<Sound>)>,
     /// The XMB's play symbol, audioplayer_plugin.rco's `tex_cp_play`: a light grey gradient, its shape in the alpha.
     pub play_icon: Option<Image>,
+    /// The boot logo, coldboot.raf, read and found playable.
+    pub boot_logo: Option<Arc<crate::raf::Raf>>,
 }
 
 /// One of the XMB's sounds, decoded: its rate, and its frames as stereo floats, left and right in turn.
@@ -77,6 +82,7 @@ pub const USED: &[&str] = &[
     "data/font/SCE-PS3-RD-L-LATIN2.TTF",
     "vsh/resource/system_plugin.rco",
     "vsh/resource/audioplayer_plugin.rco",
+    "vsh/resource/coldboot.raf",
 ];
 
 /// Whether a file of `USED` may be missing: all but `lines.qrc`, which a firmware has to have.
@@ -119,24 +125,45 @@ impl Weight {
 /// copied from.
 pub fn import(from: &Path, to: &Path) -> Result<PathBuf, String> {
     let dev_flash = resolve(from).ok_or_else(|| format!("no dev_flash with the system software installed at {}", from.display()))?;
+    let mut files = Vec::new();
     for rel in USED {
         let src = dev_flash.join(rel);
-        let bytes = match std::fs::read(&src) {
-            Ok(b) => b,
+        match std::fs::read(&src) {
+            Ok(b) => files.push((rel.to_string(), b)),
             // All but lines.qrc are for what can do without them.
-            Err(_) if optional(rel) => continue,
+            Err(_) if optional(rel) => {}
             Err(e) => return Err(format!("{}: {e}", src.display())),
-        };
+        }
+    }
+    import_files(&files, to)?;
+    Ok(dev_flash)
+}
+
+/// Writes `files` - by their path under dev_flash, as an update file gives them - into the copy at `to`, each only
+/// where it differs, and takes away the files of `USED` they leave out, so that the copy is all of one version.
+pub fn import_files(files: &[(String, Vec<u8>)], to: &Path) -> Result<(), String> {
+    for rel in USED.iter().filter(|r| !optional(r)) {
+        if !files.iter().any(|(f, _)| f == rel) {
+            return Err(format!("no {rel} in it"));
+        }
+    }
+    for rel in USED {
         let dst = to.join("dev_flash").join(rel);
-        if std::fs::read(&dst).is_ok_and(|have| have == bytes) {
+        let Some((_, bytes)) = files.iter().find(|(f, _)| f == rel) else {
+            if dst.is_file() {
+                std::fs::remove_file(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+            }
+            continue;
+        };
+        if std::fs::read(&dst).is_ok_and(|have| have == *bytes) {
             continue;
         }
         let dir = dst.parent().unwrap();
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let tmp = dst.with_extension("part");
-        std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &dst)).map_err(|e| format!("{}: {e}", dst.display()))?;
+        std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &dst)).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
-    Ok(dev_flash)
+    Ok(())
 }
 
 /// Whether the copy at `to` holds every file of `USED`.
@@ -169,7 +196,25 @@ pub fn open(path: &Path) -> Result<Firmware, String> {
             Err(e) => eprintln!("firmware: audioplayer_plugin.rco: {e}"),
         }
     }
+    if let Ok(bytes) = std::fs::read(dev_flash.join("vsh/resource/coldboot.raf")) {
+        match boot_logo(&bytes) {
+            Ok(raf) => assets.boot_logo = Some(raf),
+            Err(e) => eprintln!("firmware: coldboot.raf: {e}"),
+        }
+    }
     Ok(Firmware { dev_flash, version, assets: Arc::new(assets) })
+}
+
+/// coldboot.raf read, and its script played to its end once, on an HD output: what the player cannot do shows now.
+fn boot_logo(raw: &[u8]) -> Result<Arc<crate::raf::Raf>, String> {
+    let raf = Arc::new(crate::raf::read(raw)?);
+    let mut player = crate::raf::Player::new(raf.clone(), [1920.0, 1080.0], 16.0 / 9.0)?;
+    let mut t = 0.0;
+    while player.playing(t) && t < 60.0 {
+        player.frame(t, 1920, 1080)?;
+        t += 0.25;
+    }
+    Ok(raf)
 }
 
 /// The `dev_flash` that `path` is, holds, or lies in, with the system software installed in it.
@@ -295,7 +340,7 @@ pub fn assets(qrc: &[u8]) -> Result<Assets, String> {
     }
     let name = "particles/proc_iridescent.tga";
     let iridescent = tga_rgba(file(name)?, IRIDESCENT_SIZE).map_err(|e| format!("{name}: {e}"))?;
-    Ok(Assets { months, iridescent, fonts: Vec::new(), sounds: Vec::new(), play_icon: None })
+    Ok(Assets { months, iridescent, fonts: Vec::new(), sounds: Vec::new(), play_icon: None, boot_logo: None })
 }
 
 /// An .rco, the XMB's resource container: `tools/re/rco.py`'s reading, whose docstring has the layout. The header's
@@ -309,6 +354,8 @@ struct Rco<'a> {
 impl<'a> Rco<'a> {
     const HEADER: usize = 0xa4;
     const ENTRY: usize = 0x28;
+    /// The longest label read: the XMB's are short names.
+    const LABEL: usize = 256;
 
     fn open(raw: &'a [u8]) -> Result<Self, String> {
         if raw.get(..4) != Some(b"FRP\0".as_slice()) {
@@ -320,7 +367,7 @@ impl<'a> Rco<'a> {
                 let packed = be32(raw, Self::HEADER)? as usize;
                 let unpacked = be32(raw, Self::HEADER + 4)? as usize;
                 let body = raw.get(Self::HEADER + 12..Self::HEADER + 12 + packed).ok_or("cut short")?;
-                let body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, unpacked).map_err(|e| format!("its tables do not inflate: {e:?}"))?;
+                let body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, unpacked.min(INFLATED_MAX)).map_err(|e| format!("its tables do not inflate: {e:?}"))?;
                 let mut t = raw[..Self::HEADER].to_vec();
                 t.extend(body);
                 t.into()
@@ -350,11 +397,13 @@ impl<'a> Rco<'a> {
         let table = table as usize;
         let labels = self.word(16)? as usize;
         let (size, count) = (self.at(table + 12)? as usize, self.at(table + 16)? as usize);
+        // No more entries than the tables hold, whatever the count claims, and no label longer than a name.
+        let count = count.min(self.tab.len() / Self::ENTRY);
         let mut out = Vec::with_capacity(count);
         let mut child = table + size;
         for _ in 0..count {
             let s = self.tab.get(labels + self.at(child + 4)? as usize..).ok_or("cut short")?;
-            let end = s.iter().position(|&b| b == 0).ok_or("an unended label")?;
+            let end = s.iter().take(Self::LABEL).position(|&b| b == 0).ok_or("an unended label")?;
             out.push((String::from_utf8_lossy(&s[..end]).into_owned(), child + Self::ENTRY));
             let next = self.at(child + 20)? as usize;
             if next == 0 {
@@ -377,7 +426,10 @@ pub fn rco_sounds(raw: &[u8]) -> Result<Vec<(String, Arc<Sound>)>, String> {
     let rco = Rco::open(raw)?;
     let mut out = Vec::new();
     for (name, d) in rco.entries(7)? {
-        let (format, channels) = (u16::from_be_bytes([rco.tab[d], rco.tab[d + 1]]), rco.tab[d + 2] as usize);
+        let Some(&[f0, f1, channels]) = rco.tab.get(d..d + 3) else {
+            return Err(format!("{name}: cut short"));
+        };
+        let (format, channels) = (u16::from_be_bytes([f0, f1]), channels as usize);
         if format != 1 || !(1..=2).contains(&channels) {
             continue;
         }
@@ -408,15 +460,18 @@ pub struct Image {
 pub fn rco_image(raw: &[u8], label: &str) -> Result<Option<Image>, String> {
     let rco = Rco::open(raw)?;
     let Some((_, d)) = rco.entries(9)?.into_iter().find(|(n, _)| n == label) else { return Ok(None) };
-    let format = u16::from_be_bytes([rco.tab[d], rco.tab[d + 1]]);
+    let Some(&[f0, f1, _, packed]) = rco.tab.get(d..d + 4) else {
+        return Err(format!("{label}: cut short"));
+    };
+    let format = u16::from_be_bytes([f0, f1]);
     if format != 5 {
         return Err(format!("{label}: format {format}, not a GIM"));
     }
-    let (packed, len, start) = (rco.tab[d + 3], rco.at(d + 4)? as usize, rco.at(d + 8)? as usize);
+    let (len, start) = (rco.at(d + 4)? as usize, rco.at(d + 8)? as usize);
     let bytes = rco.data(32, start, len)?;
     let gim_bytes = if packed == 1 {
         let size = rco.at(d + 16)? as usize;
-        std::borrow::Cow::Owned(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, size).map_err(|e| format!("{label}: does not inflate: {e:?}"))?)
+        std::borrow::Cow::Owned(miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, size.min(INFLATED_MAX)).map_err(|e| format!("{label}: does not inflate: {e:?}"))?)
     } else {
         std::borrow::Cow::Borrowed(bytes)
     };
@@ -437,7 +492,9 @@ fn gim(b: &[u8]) -> Result<Image, String> {
         let (kind, size, data) = (u16_at(off)?, be32(b, off + 4)? as usize, be32(b, off + 12)? as usize);
         match kind {
             4 => break off + data,
-            2 | 3 => off += data,
+            // A block's data lies past its 16-byte header, or the walk would stand still.
+            2 | 3 if data >= 0x10 => off += data,
+            2 | 3 => return Err("a block whose data does not follow it".into()),
             _ if size > 0 => off += size,
             _ => return Err("no image in it".into()),
         }
@@ -448,6 +505,11 @@ fn gim(b: &[u8]) -> Result<Image, String> {
     }
     let pixels = image + be32(b, image + 0x1c)? as usize;
     let pitch = (width * 4).div_ceil(16) * 16;
+    // The rows are all there before room is made for them.
+    let rows = height.checked_sub(1).map_or(0, |last| last * pitch + width * 4);
+    if pixels.checked_add(rows).is_none_or(|end| end > b.len()) {
+        return Err("its pixels are cut short".into());
+    }
     let mut rgba = Vec::with_capacity(width * height * 4);
     for y in 0..height {
         rgba.extend_from_slice(b.get(pixels + y * pitch..pixels + y * pitch + width * 4).ok_or("cut short")?);
@@ -511,12 +573,19 @@ fn tga_rgba(b: &[u8], size: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The most any of the firmware's zlib streams is let inflate to, whatever its header claims: many times the largest
+/// real one, so that a damaged file cannot ask for gigabytes.
+pub(crate) const INFLATED_MAX: usize = 32 << 20;
+
 /// A QRC container's QRCF: 'QRCC', the inflated size and a zlib stream, or a bare QRCF.
 fn inflate(raw: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     match raw.get(..4) {
         Some(b"QRCF") => Ok(raw.into()),
         Some(b"QRCC") => {
             let size = be32(raw, 4)? as usize;
+            if size > INFLATED_MAX {
+                return Err(format!("it claims to inflate to {size} bytes"));
+            }
             let data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&raw[8..], size).map_err(|e| format!("its stream does not inflate: {e:?}"))?;
             if data.len() != size {
                 return Err(format!("it inflates to {} bytes, not {size}", data.len()));
@@ -612,6 +681,7 @@ pub struct Active {
     pub months: bool,
     pub iridescent: bool,
     pub fonts: bool,
+    pub boot_logo: bool,
 }
 
 impl Active {
@@ -620,6 +690,9 @@ impl Active {
     }
     pub fn iridescent(&self) -> Option<&[u8]> {
         self.iridescent.then_some(self.assets.iridescent.as_slice())
+    }
+    pub fn boot_logo(&self) -> Option<&Arc<crate::raf::Raf>> {
+        self.assets.boot_logo.as_ref().filter(|_| self.boot_logo)
     }
 }
 
@@ -630,7 +703,7 @@ static ACTIVE: Mutex<(u64, Option<Active>)> = Mutex::new((0, None));
 pub fn set_active(active: Option<Active>) {
     let mut a = ACTIVE.lock().unwrap();
     let same = match (&a.1, &active) {
-        (Some(x), Some(y)) => Arc::ptr_eq(&x.assets, &y.assets) && x.months == y.months && x.iridescent == y.iridescent && x.fonts == y.fonts,
+        (Some(x), Some(y)) => Arc::ptr_eq(&x.assets, &y.assets) && x.months == y.months && x.iridescent == y.iridescent && x.fonts == y.fonts && x.boot_logo == y.boot_logo,
         (None, None) => true,
         _ => false,
     };

@@ -546,8 +546,10 @@ vec3 gt7(vec3 v) {
 }
 // Under HDR (uTmRange over 1: hdr.rs) the curves made for SDR are stretched to the display's peak: each runs on the
 // light over the range and its result is scaled back by it, so that what clipped at the white rolls off to the peak
-// instead, the mid-tones kept where the mid-grey match puts them. Gran Turismo 7's has its own peak (tonemap_gt7.rs).
-// At a range of 1 the divisions and the products are exact, and nothing moves.
+// instead, the mid-tones kept where the mid-grey match puts them. Gran Turismo 7's has its own peak (tonemap_gt7.rs),
+// and Uchimura's Gran Turismo its maximum brightness P, which set_tonemap puts at the peak (uTmGt[0] times the range):
+// its toe and straight middle stay as they are, as he made it for HDR. At a range of 1 the divisions and the products
+// are exact, and nothing moves.
 vec3 tonemapped(vec3 x) {
   vec3 v = pow(max(x, 0.0), vec3(2.2)) * uTmGain * uTmMatch;
   float r = uTmRange;
@@ -558,7 +560,7 @@ vec3 tonemapped(vec3 x) {
   } else if (uTonemap == 2) {
     o = r == 1.0 ? clamp(agx(v), 0.0, 1.0) : encode(r * pow(clamp(agx(s), 0.0, 1.0), vec3(2.2)));
   } else if (uTonemap == 3) {
-    o = encode(r * vec3(gt(s.r), gt(s.g), gt(s.b)));
+    o = encode(vec3(gt(v.r), gt(v.g), gt(v.b)));
   } else if (uTonemap == 4) {
     o = encode(r * hable(2.0 * s) / hable(vec3(uTmHableWhite)));
   } else if (uTonemap == 6) {
@@ -758,7 +760,8 @@ fn tonemap_grey(n: &NativeSettings, v: f64, range: f32) -> f64 {
     if n.tonemap.round() as i32 == 6 {
         return f64::from(tonemap_gt7::ToneMapping::new(&gt7_params(n, range)).grey(v as f32));
     }
-    let v = v / r;
+    // Gran Turismo runs unstretched, its P at the peak (gt_uniforms).
+    let (v, r) = if n.tonemap.round() as i32 == 3 { (v, 1.0) } else { (v / r, r) };
     r * match n.tonemap.round() as i32 {
         1 => {
             let a = v * (v + 0.0245786) - 0.000090537;
@@ -774,7 +777,7 @@ fn tonemap_grey(n: &NativeSettings, v: f64, range: f32) -> f64 {
         }
         3 => {
             let (p, a, m, l, c, b) =
-                (n.tm_gt_max, n.tm_gt_contrast, n.tm_gt_linear_start, n.tm_gt_linear_length, n.tm_gt_black, n.tm_gt_pedestal);
+                (n.tm_gt_max * f64::from(range.max(1.0)), n.tm_gt_contrast, n.tm_gt_linear_start, n.tm_gt_linear_length, n.tm_gt_black, n.tm_gt_pedestal);
             let l0 = ((p - m) * l) / a;
             let (s0, s1) = (m + l0, m + a * l0);
             let cp = -((a * p) / (p - s1).max(1e-5)) / p;
@@ -815,6 +818,11 @@ pub fn mid_grey_gain(n: &NativeSettings, range: f32) -> f64 {
         }
     }
     (0.5 * (lo + hi)).exp()
+}
+
+/// Gran Turismo's uTmGt: P, a, m, l, c, b, with P (its maximum brightness) at the peak under HDR.
+pub fn gt_uniforms(n: &NativeSettings, range: f32) -> [f32; 6] {
+    [(n.tm_gt_max * f64::from(range.max(1.0))) as f32, n.tm_gt_contrast as f32, n.tm_gt_linear_start as f32, n.tm_gt_linear_length as f32, n.tm_gt_black as f32, n.tm_gt_pedestal as f32]
 }
 
 /// The uniforms TONEMAPPERS reads, which a program using it lists.
@@ -869,8 +877,7 @@ pub fn set_tonemap(gl: &Gl, p: &Program, n: &NativeSettings, lut: &Gt7Lut, range
         gl.uniform_1_f32(p.u("uTmMatch"), if n.tm_match != 0.0 { mid_grey_gain(n, range) as f32 } else { 1.0 });
         gl.uniform_1_f32(p.u("uTmSaturation"), n.tm_saturation as f32);
         gl.uniform_1_i32(p.u("uTmAgxLook"), n.tm_agx_look.round() as i32);
-        let gt = [n.tm_gt_max, n.tm_gt_contrast, n.tm_gt_linear_start, n.tm_gt_linear_length, n.tm_gt_black, n.tm_gt_pedestal];
-        gl.uniform_1_f32_slice(p.u("uTmGt"), &gt.map(|v| v as f32));
+        gl.uniform_1_f32_slice(p.u("uTmGt"), &gt_uniforms(n, range));
         gl.uniform_1_f32(p.u("uTmHableWhite"), n.tm_hable_white as f32);
         gl.uniform_1_f32(p.u("uTmReinhardWhite"), n.tm_reinhard_white as f32);
     }
@@ -963,6 +970,14 @@ pub struct PostProcess {
 }
 
 impl PostProcess {
+    /// The scene started over for the XMB's start played again: auto exposure from nothing, and the noise's and the
+    /// grain's counters back to where the renderer starts them, as at the app's start.
+    pub fn restart(&mut self) {
+        self.ae.fresh = true;
+        self.noise_count = 0;
+        self.frame = 0;
+    }
+
     /// Desktop GL has float targets in its core, so the glare's chain is always drawn, as the console's is.
     pub fn new(gl: &Gl) -> Self {
         let noise = vec![0u8; NOISE_SIZE * NOISE_SIZE * 4];

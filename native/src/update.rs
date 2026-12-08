@@ -110,14 +110,21 @@ impl Status {
     }
 }
 
-/// The updater: its status, which its thread writes.
+/// The updater: its status, which its thread writes, and the highlights of the version its last check found newer,
+/// as that version's signed manifest gives them.
 pub struct Updater {
     status: Arc<Mutex<Status>>,
+    notes: Arc<Mutex<Vec<String>>>,
 }
 
 impl Updater {
     pub fn new() -> Self {
-        Updater { status: Arc::new(Mutex::new(Status::Idle)) }
+        Updater { status: Arc::new(Mutex::new(Status::Idle)), notes: Arc::default() }
+    }
+
+    /// The highlights of the version found, as shown (`signing::shown`): none before a check has found one.
+    pub fn notes(&self) -> Vec<String> {
+        self.notes.lock().map(|n| n.iter().map(|n| crate::signing::shown(n)).collect()).unwrap_or_default()
     }
 
     pub fn status(&self) -> Status {
@@ -141,6 +148,7 @@ impl Updater {
         }
         self.set(Status::Checking);
         let status = self.status.clone();
+        let notes = self.notes.clone();
         let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
             crate::cpu::lowest_priority();
             let set = |s: Status| {
@@ -148,7 +156,12 @@ impl Updater {
                     *lock = s;
                 }
             };
-            set(match run(install, automatic, force, latest, &set) {
+            let keep = |n: Vec<String>| {
+                if let Ok(mut lock) = notes.lock() {
+                    *lock = n;
+                }
+            };
+            set(match run(install, automatic, force, latest, &set, &keep) {
                 Ok(s) => s,
                 Err(e) => Status::Failed(e),
             });
@@ -161,8 +174,8 @@ impl Updater {
 
 /// The check, and with `install` the download.
 #[cfg(windows)]
-fn run(install: bool, automatic: bool, force: bool, latest: bool, set: &dyn Fn(Status)) -> Result<Status, String> {
-    let source = Source::new();
+fn run(install: bool, automatic: bool, force: bool, latest: bool, set: &dyn Fn(Status), keep: &dyn Fn(Vec<String>)) -> Result<Status, String> {
+    let source = Source::new()?;
     let tag = if latest {
         source.latest()?
     } else {
@@ -187,6 +200,7 @@ fn run(install: bool, automatic: bool, force: bool, latest: bool, set: &dyn Fn(S
     if m.size > MAX_INSTALLER {
         return Err(format!("the installer would be {} MB", m.size / 1_000_000));
     }
+    keep(m.notes.clone());
     if !install {
         return Ok(Status::Available { version: stable });
     }
@@ -198,7 +212,7 @@ fn run(install: bool, automatic: bool, force: bool, latest: bool, set: &dyn Fn(S
 }
 
 #[cfg(not(windows))]
-fn run(_install: bool, _automatic: bool, _force: bool, _latest: bool, _set: &dyn Fn(Status)) -> Result<Status, String> {
+fn run(_install: bool, _automatic: bool, _force: bool, _latest: bool, _set: &dyn Fn(Status), _keep: &dyn Fn(Vec<String>)) -> Result<Status, String> {
     Err("updates are checked on Windows only".into())
 }
 
@@ -321,14 +335,14 @@ enum Source {
 }
 
 impl Source {
-    fn new() -> Self {
+    fn new() -> Result<Self, String> {
         if let Some(dir) = std::env::var_os("NAGARE_UPDATE_SOURCE") {
-            return Source::Folder(PathBuf::from(dir));
+            return Ok(Source::Folder(PathBuf::from(dir)));
         }
         #[cfg(windows)]
-        return Source::Web(agent());
+        return Ok(Source::Web(agent()?));
         #[cfg(not(windows))]
-        Source::None
+        Ok(Source::None)
     }
 
     /// The whole of `url`'s body, at most `limit` bytes.
@@ -391,13 +405,16 @@ pub fn allowed(url: &str) -> Result<(), String> {
 }
 
 /// The HTTP client: HTTPS only, Mozilla's roots, no redirects followed by itself (`get` follows them, checking each),
-/// statuses handed back rather than taken for errors, and timeouts.
+/// statuses handed back rather than taken for errors, timeouts, and the proxy the Network settings set for updates, or
+/// none - never one from the environment. An error if the proxy set can't be used.
 #[cfg(windows)]
-fn agent() -> ureq::Agent {
+fn agent() -> Result<ureq::Agent, String> {
     use std::time::Duration;
     let tls = ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::WebPki).build();
-    ureq::Agent::config_builder()
+    let proxy = crate::net::proxy_for(crate::net::Use::Updates)?;
+    Ok(ureq::Agent::config_builder()
         .https_only(true)
+        .proxy(proxy)
         .tls_config(tls)
         .max_redirects(0)
         .max_redirects_will_error(false)
@@ -406,7 +423,7 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_global(Some(Duration::from_secs(600)))
         .build()
-        .into()
+        .into())
 }
 
 /// GETs `url`, following at most five redirects, each checked by `allowed`, and returns the body's reader, which fails
@@ -416,7 +433,7 @@ fn get(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Box<dyn std::io::Re
     let mut url = url.to_string();
     for _ in 0..=5 {
         allowed(&url)?;
-        let response = agent.get(&url).call().map_err(|e| format!("{}: {e}", host(&url)))?;
+        let response = agent.get(&url).call().map_err(|e| crate::net::explained(crate::net::Use::Updates, format!("{}: {e}", host(&url))))?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
             let location = response
@@ -473,7 +490,7 @@ fn latest_from(location: &str) -> Result<String, String> {
 #[cfg(windows)]
 pub fn probe(url: &str) -> Result<String, String> {
     use std::io::Read;
-    let agent = agent();
+    let agent = agent()?;
     let mut body = Vec::new();
     get(&agent, url, MAX_INSTALLER)?.read_to_end(&mut body).map_err(|e| e.to_string())?;
     Ok(format!("{} bytes from {url}", body.len()))
@@ -542,7 +559,7 @@ mod tests {
     #[test]
     #[ignore]
     fn latest_live() {
-        let tag = latest_tag(&agent()).expect("no latest release");
+        let tag = latest_tag(&agent().unwrap()).expect("no latest release");
         assert!(version::parse(&tag).is_some(), "{tag:?}");
         eprintln!("latest release: {tag}");
     }
@@ -551,7 +568,7 @@ mod tests {
     #[test]
     #[ignore]
     fn tls() {
-        let agent = agent();
+        let agent = agent().unwrap();
         for host in ["expired", "wrong.host", "self-signed", "untrusted-root"] {
             let url = format!("https://{host}.badssl.com/");
             assert!(agent.get(&url).call().is_err(), "{url} was accepted");
@@ -566,7 +583,7 @@ mod tests {
         use ed25519_dalek::Signer;
         let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
         let public = signing::hex(&key.verifying_key().to_bytes());
-        let m = signing::Manifest { version: "0.1.1".into(), installer: "nagare-setup-0.1.1.exe".into(), size: 3, sha256: "ab".repeat(32) };
+        let m = signing::Manifest { version: "0.1.1".into(), installer: "nagare-setup-0.1.1.exe".into(), size: 3, sha256: "ab".repeat(32), notes: vec!["**Faster.** More frames.".into()] };
         let json = signing::manifest_json(&m);
         let sig = signing::hex(&key.sign(json.as_bytes()).to_bytes());
         assert_eq!(signing::verify(json.as_bytes(), &sig, &[&public]), Ok(m.clone()));
@@ -577,5 +594,32 @@ mod tests {
         let json = signing::manifest_json(&odd);
         let sig = signing::hex(&key.sign(json.as_bytes()).to_bytes());
         assert!(signing::verify(json.as_bytes(), &sig, &[&public]).is_err());
+    }
+
+    /// The highlights are the bullets under `## Highlights` alone, shown without their `**`; a manifest without notes
+    /// is read as one with none, as older releases' are.
+    #[cfg(windows)]
+    #[test]
+    fn highlights() {
+        let md = "<!-- a draft -->
+What it is about.
+
+## Highlights
+
+- **One.** First.
+- **Two.** Second.
+
+### Rendering
+
+- **Not this.** Later.
+";
+        let notes = signing::highlights(md);
+        assert_eq!(notes, ["**One.** First.", "**Two.** Second."]);
+        assert_eq!(signing::shown(&notes[0]), "One. First.");
+        let old = br#"{"installer":"nagare-setup-0.1.1.exe","sha256":"abababababababababababababababababababababababababababababababab","size":3,"version":"0.1.1"}"#;
+        use ed25519_dalek::Signer;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let sig = signing::hex(&key.sign(old).to_bytes());
+        assert!(signing::verify(old, &sig, &[&signing::hex(&key.verifying_key().to_bytes())]).is_ok_and(|m| m.notes.is_empty()));
     }
 }

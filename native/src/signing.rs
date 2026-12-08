@@ -1,5 +1,6 @@
 //! The update manifest and its signature, shared by the app's updater (`update.rs`) and the release tool
-//! (`src/bin/release.rs`), which writes and signs the manifest in the release workflow.
+//! (`release/`, `nagare-release`, which compiles this file in by path), which writes and signs the manifest in the release
+//! workflow's sign job.
 //!
 //! The manifest is a small JSON file, `nagare-update.json`, published with each release: the version, the
 //! installer's file name, its size and its SHA-256. `nagare-update.json.sig` beside it is an Ed25519 signature of the
@@ -24,6 +25,34 @@ pub struct Manifest {
     pub installer: String,
     pub size: u64,
     pub sha256: String,
+    /// The release's highlights (`.github/whats-new.md`'s), shown with the update: none in a manifest without them.
+    pub notes: Vec<String>,
+}
+
+/// The most highlights a manifest carries, and the most characters each may show (its `**` aside): what the update
+/// card has room for (docs/release-notes.md).
+pub const MAX_NOTES: usize = 4;
+pub const NOTE_CHARS: usize = 110;
+
+/// The highlights in release notes written as docs/release-notes.md says: the bullets under the `## Highlights`
+/// heading, up to the next heading.
+#[allow(dead_code)] // the release tool's, and the tests'
+pub fn highlights(markdown: &str) -> Vec<String> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in markdown.lines().map(str::trim) {
+        if line.starts_with('#') {
+            on = line.trim_start_matches('#').trim().eq_ignore_ascii_case("highlights");
+        } else if let (true, Some(bullet)) = (on, line.strip_prefix("- ")) {
+            out.push(bullet.trim().to_string());
+        }
+    }
+    out
+}
+
+/// A highlight as it is shown: its `**` taken out.
+pub fn shown(note: &str) -> String {
+    note.replace("**", "")
 }
 
 /// The installer's file name for `version`, the only one a manifest may name.
@@ -34,13 +63,16 @@ pub fn installer_name(version: &str) -> String {
 /// The manifest's bytes, as the release tool writes and signs them.
 #[allow(dead_code)] // the release tool's, and the tests'
 pub fn manifest_json(m: &Manifest) -> String {
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "version": m.version,
         "installer": m.installer,
         "size": m.size,
         "sha256": m.sha256,
-    })
-    .to_string()
+    });
+    if !m.notes.is_empty() {
+        v["notes"] = m.notes.clone().into();
+    }
+    v.to_string()
 }
 
 /// The manifest in `bytes`, if one of `keys` (hex) verifies `signature` (hex) over exactly those bytes, and it is
@@ -66,6 +98,19 @@ pub fn verify(bytes: &[u8], signature: &str, keys: &[&str]) -> Result<Manifest, 
         installer: text("installer")?,
         size: v["size"].as_u64().ok_or("the manifest has no size")?,
         sha256: text("sha256")?.to_lowercase(),
+        // At most MAX_NOTES, each plain text of a line, cut at twice what the card shows: they are signed, but the
+        // card is no place for more.
+        notes: v["notes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| n.as_str())
+                    .map(|n| n.chars().filter(|c| !c.is_control()).take(2 * NOTE_CHARS).collect::<String>().trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .take(MAX_NOTES)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     if crate::version::parse(&m.version).is_none() {
         return Err(format!("the manifest's version {:?} is not a version", m.version));

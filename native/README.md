@@ -12,7 +12,9 @@ it is a window.
 The scene renderer - the wave, the particles, the backdrop, the passes after the wave, and the enhancements - lives in a
 library crate, `nagare-scene` (`scene/`), so other front-ends can draw the same scene; this crate (`src/`) is its
 wallpaper front-end and re-exports the library's modules, so its `crate::wave`, `crate::settings`, ... keep resolving.
-`native/` is a Cargo workspace of the two (`xtask` stays outside it). A change to shared rendering code is gated by the
+A third crate, `nagare-pup` (`pup/`), reads Sony's update file for the Firmware block (see
+[Your firmware](#your-firmware)). A fourth, `nagare-release` (`release/`), is the release workflow's signing tool. `native/` is a Cargo workspace of the
+four (`xtask` stays outside it). A change to shared rendering code is gated by the
 byte-for-byte regression shots - see [docs/testing.md](docs/testing.md).
 
 ```bash
@@ -130,14 +132,16 @@ shows as off, and turning it on in the panel turns it back on there too.
 
 ## Software Update
 
-Nagare's only use of the network (`update.rs`, Windows only). Nothing is sent until the user agrees: a card on the
+Nagare's use of the network (`update.rs`, Windows only), with the Firmware block's Download from Sony, which asks
+Sony's update server for nothing until it is clicked. Nothing is sent until the user agrees: a card on the
 scene, 8 s into the XMB's start, says that Nagare checks GitHub for a newer version every day or two and downloads it,
 then asks before installing it, and that nothing about the user or the PC is sent. Its **OK**, or closing it, turns the checks on, and **No, don't
-check** turns them off. Its buttons are caught as the poke tip's × is, behind the icons too. The panel's top row ends
-with **Software Update:**, the channel (**Stable**, the default, or **Latest release**: `updateChannel`, also under
-Resources > Software Update), an **Auto-check** box (which answers the card's question too), **Check now** and
-**Reinstall**, with a line under it saying what the updater did last, and when it next checks. The config keeps
-`updateConsent`, `updateAuto` and `updateNext`.
+check** turns them off. Its buttons are caught as the poke tip's × is, behind the icons too. In the panel, a row of the
+header's grid, **Software Update**, says where this copy stands - its version, what the updater did last, and when it
+next checks - over **Check Now**, the channel (**Stable releases**, the default, or **Every release**: `updateChannel`,
+also under Resources > Software Update), **Keep up to date** (which answers the card's question too) and **More >
+Reinstall**. An update downloaded and waiting puts **Install Nagare X** and **What's New** at the right of the panel's
+top row, beside the frame rate. The config keeps `updateConsent`, `updateAuto` and `updateNext`.
 
 **Reinstall** forces a download and install of the channel's version whatever this copy is: the same version, to repair
 an install, or even a newer one, to go back to that release. It goes through the same checks as any update (the
@@ -147,12 +151,13 @@ installed.
 - **When.** A run's first check comes a random 1 to 60 minutes after the start, but never before the time the last run
   set. After a check comes a random wait of 24 to 48 hours, or 2 to 6 after a failure.
 - **What.** The tag in the repository's `update/stable.txt`, read from GitHub, names the release to update to
-  ([update/README.md](../update/README.md)). On *Latest release* it is the newest release published (no draft, no
+  ([update/README.md](../update/README.md)). On *Every release* it is the newest release published (no draft, no
   pre-release) instead: a HEAD request to `github.com/bungholesurfers/Nagare/releases/latest`, whose redirect to
   `.../releases/tag/vX.Y.Z` carries the tag - only the redirect is read, no page, a few hundred bytes, on a host the
   updater already uses and outside the API's rate limits. Each release carries `nagare-update.json`: the version, the installer's
   name, its size and its SHA-256. It is signed with Ed25519 by the release key, the release workflow's secret
-  `NAGARE_UPDATE_KEY`, whose public half is in `signing.rs`. The manifest is believed only if that key signed it, it
+  `NAGARE_UPDATE_KEY`, whose public half is in `signing.rs`; only the workflow's sign job is given it, and that job
+  builds nothing but `nagare-release`, so no build script or proc macro of the rest's runs where the key is. The manifest is believed only if that key signed it, it
   names the tag's version and an installer named for it, and that version is newer than this one. The installer is
   kept only if its size and SHA-256 match. A tag naming an older version does nothing, so the unsigned pointer can at
   worst hold updates back.
@@ -165,16 +170,43 @@ installed.
     pinned updater would then stop updating, including the update that would fix it. The signature is what makes a
     download trustworthy, whatever happened to the connection.
   - The requests carry only a User-Agent naming Nagare and its version.
+  - Through the SOCKS5 proxy the Network row sets, if it is set for Software Update ([Network](#network)).
+
+## Network
+
+The header's **Network** row (`net.rs`, after PimpMyShell's): Nagare's two uses of the network - Software Update, to
+GitHub, and the firmware's Download from Sony - go directly, or through a SOCKS5 proxy.
+
+- **The address.** `socks5h://host:port` has the proxy look names up too, so nothing about where Nagare is going leaves
+  the PC but through it (Tor's is `socks5h://127.0.0.1:9050`); `socks5://` looks them up here. A user and password go
+  before the host: `socks5h://user:password@host:port`. A malformed address says what is wrong under the field.
+- **What goes through it.** **Software Update** and **Firmware downloads**, each on its own switch, both on once an
+  address is entered. A use the proxy is set for never goes without it: an address that can't be used, or a proxy that
+  can't be reached, fails it, and its error says it went through the proxy.
+- **A login of its own for each** (a box, off by default). With it on, each use goes as a user and password made up
+  for this run of Nagare, which Tor takes
+  as a stream of its own, on a circuit of its own. An address with a login of its own keeps that one.
+- **Nothing else is followed.** Not Windows' proxy settings, nor the environment's `ALL_PROXY` and `HTTPS_PROXY`, which
+  ureq would otherwise take up by itself: every agent is handed the proxy, or none, explicitly.
+- **Kept apart.** The settings live in `network.json` beside the config, not in `config.json`, so that the config can
+  be shared without them; the file exists only while something is set, and is written only when a change is committed
+  (the field left, or a box ticked). The proxy is never written to the log. `--test` reads one only from where
+  `NAGARE_NETWORK` points, and `--update-fetch URL` follows `network.json`, or the one `NAGARE_NETWORK` names, so a
+  proxy can be tried from the command line. Windows only, as Nagare's network is.
 - **Installing, when you say so.** The installer is downloaded into `%TEMP%\nagare-update`, as VS Code's per-user
   setup downloads its own into `%TEMP%`, and checked. Nothing is installed without the user's word:
-  - **A card on the scene**, with the installer's glass box, says that version X is downloaded and checked, its size,
-    and that installing closes Nagare for a few seconds and keeps the settings. It offers **Install now**, **Later**
-    (or ×: no more card this run; the next check brings it back) and **What's new** (the release's page, in the
-    browser). Its buttons are caught as the question card's are.
-  - **The panel's top** says the same, with **Install now** and **What's new** on the status line.
+  - **A card on the scene**, with the installer's glass box, lists the release's highlights - the ones in its signed
+    manifest, from `.github/whats-new.md` (`native/docs/release-notes.md`) - then says that version X is downloaded
+    and checked, its size, and that installing closes Nagare for a few seconds and keeps the settings. It offers
+    **Install now**, **Later** (or ×: no card for three days), **Skip this version** (no card or notification for
+    it again; a newer one brings them back, and the panel and the tray still offer this one) and **What's new** (the
+    release's page, in the browser). Later and Skip are kept in the config. Its buttons are caught as the question
+    card's are.
+  - **The panel's top** says the same, with **Install Nagare X** and **What's New** at its right, and Software Update
+    lists the highlights under its status.
   - **The tray icon's menu** gains an item at its top while an update waits - *Install Nagare 0.1.3*, or for a copy that
-    cannot install it *Nagare 0.1.3 is out: open its page* - and a notification tells of it once a run, the installer's
-    box beside its words.
+    cannot install it *Nagare 0.1.3 is out: open its page* - and a notification tells of it once for each version
+    (none for one skipped), the installer's box beside its words.
   - **`updateAutoInstall`** (Resources > Software Update, off by default) installs by itself instead, once nothing is
     full screen, with no card.
 
@@ -187,7 +219,7 @@ installed.
   Once Nagare is that version, the folder is cleared away; the uninstaller removes it too.
 
 To test it without publishing anything:
-- `NAGARE_UPDATE_SOURCE=FOLDER` reads `stable.txt` (or, on *Latest release*, `latest.txt`), the manifest, its signature and the installer from a folder.
+- `NAGARE_UPDATE_SOURCE=FOLDER` reads `stable.txt` (or, on *Every release*, `latest.txt`), the manifest, its signature and the installer from a folder.
 - `NAGARE_UPDATE_NOW=1` checks 5 s after the start, as if the card had been answered OK (with `--no-save`, nothing of it
   is kept); `NAGARE_UPDATE_NOW=force` makes that check a forced one, as Reinstall does. Neither variable is passed on
   to the installer.
@@ -195,8 +227,10 @@ To test it without publishing anything:
 - `cargo test --release -- --ignored tls` checks that the client refuses expired, wrong-name, self-signed and
   unknown-authority certificates (it goes to the network).
 
-`nagare-release` (`src/bin/release.rs`) is the release workflow's side: `keygen` makes a key, and `manifest` writes and
-signs a release's manifest, checking that the app knows the key.
+`nagare-release` (`release/`) is the release workflow's side: `keygen` makes a key, and `manifest` writes and signs a
+release's manifest, checking that the app knows the key. It is a crate of its own, built with
+`cargo build --release -p nagare-release`: it compiles in the app's `signing.rs` and `version.rs` by path and needs only
+the crypto crates and serde_json, so the workflow's sign job, the only one given the key, builds nothing else.
 
 ## Wallpaper mode: the mouse and the settings
 
@@ -304,7 +338,14 @@ window held in its keyboard move for 3 s: a 3,002 ms frame before, 18.5 ms after
 
 On Windows nothing is drawn while no one can see it: while the session is locked or its display is off
 (`presence.rs`, from the system's own notifications), the loop just waits; the Resources tab adds the other programs'
-conditions (below). And should vsync stop waiting - with no
+conditions (below). Windows often starts the session before its user is there: after a restart, its automatic restart
+sign-on (*Use my sign-in info to automatically finish setting up*, on by default) signs the user in and locks the
+session at once, and Nagare starts with Windows behind the lock screen. A lock already there sends no notification, so
+`presence.rs` asks for the session's state (`WTSSessionInfoEx`) as its notifications begin, and again once a second
+while it is locked. Started in a locked session, Nagare makes its window and shows it black, as the XMB's start
+begins, and waits there, at about 1% of one core: no frame, no XMB start, no warning, benchmark, boot sound or
+Software Update check until the session is unlocked - then it starts as it would have at sign-in.
+`NAGARE_LOCKED=SEC` plays a session locked at the start and unlocked SEC seconds later, to try it. And should vsync stop waiting - with no
 refresh to wait on, it returns at once, and the frames ran at 500 to 950 a second unseen - a frame is held to at
 least nine tenths of the refresh period by the clock, which never waits while vsync works.
 
@@ -320,8 +361,9 @@ it is given to, without changing what the config keeps.
 
 `intro.rs` and `machine.rs`, the app's own. When the display drivers are new to Nagare - DXGI's adapters, their PCI
 identities and driver versions, against what `machine.json` (beside the config, apart from it) last saw; so at the first
-start too - the **benchmark** runs: behind the icons, every window minimized first (as Windows + M does), the scene is
-drawn as it always is, uncapped and unseen, under a black screen of the console's dialogs - two lines across the screen,
+start too - the **benchmark** runs: behind the icons (at the first start, nothing saved yet, every window minimized
+first, as Windows + M does; not for new drivers, which leave the windows as they are), the scene is
+drawn as it always is, uncapped, under a black screen of the console's dialogs - two lines across the screen,
 and between them what is going on and a progress bar. It starts black and lets the scene through over half a second,
 blurred as under the epilepsy warning (`epilepsyWarningBlurPx`), the blur going over the same half second; the scene
 itself comes in slowly under it, by the XMB's own fade - the background hidden at once and shown again, as
@@ -335,8 +377,12 @@ the blur's passes blur no less, fade in and out instead (as for the epilepsy war
 height from its top and bottom; the warning and the intro are laid out on a 16:9 canvas fitted into the window, so that
 a 4:3 screen leaves more room above and below. It stops by the wall clock, 2 s of warm-up and 8 s measured
 (frames held back for a pause start the count again), and counts the frames drawn; what it measured and the cap that
-chooses show for 13 s ("Reached 667 FPS, uncapped. Nagare will draw at up to 60 FPS. You can change this later in
-Settings.", Nagare in bold), the bar running down the time left, then fade. `machine.json` keeps the drivers, the frames a second and the renderer. Resources'
+chooses show for 13 s ("Reached 667 FPS, uncapped. Nagare will draw at up to 60 FPS. You can change the cap any time
+in Settings, under Frame rate.", Nagare in bold) - or, when it says more, as the software renderer's does, as long as it
+takes to read (2 s, then 4 words a second, up to 30 s) - the bar running down the time left, then fade. `machine.json`
+keeps the drivers, the frames a second, the renderer and whether it was the CPU's (`benchmarkOnCpu`). A benchmark on the
+CPU says nothing of the GPU: the next time the scene draws on one - Resources' renderer changed, a fallback recovered, or
+the next start - it runs again, short, so that the CPU's frame rate does not hold Auto's cap at 30. Resources'
 *Benchmark (5 sec)* and *Benchmark (10 sec)* run it at any time, short or full.
 
 Once the first start's has run, a benchmark is **short**: half as long (1 s of warm-up, 4 s measured, the result for
@@ -356,7 +402,7 @@ LOICENSE, then NOTHING with A LOICENSE and A TV LOICENSE now and then - the one 
 their distance, blurred with its speed (painted at points over a 1/30 s shutter, a pixel or so apart). It clicks once, on to A LOICENSE, holds there for a second, then spins on over 7 s, slow at first, gathering speed, and slowing to a
 stop on EVERYTHING as a wheel's pointer does, catching on each word and flicking past it, the last ones slowly; then
 the others fade and the card goes black. The XMB's
-start then plays from its beginning, AE starting again from nothing (as it does whenever the XMB's start plays again),
+start then plays from its beginning, on a clean slate (as it does whenever the XMB's start plays again: see below),
 and 13 s into it a notification, "You have earned a trophy.", points the new user
 at the Nagare Orb (Norb) in the tray for the settings: a toast in Nagare's name (registered for the user under
 `HKCU\Software\Classes\AppUserModelId\Nagare`, which the uninstaller removes), a reminder on screen until its one button,
@@ -570,22 +616,44 @@ passes are the console's, unchanged.
 The console's scene is SDR through and through: its passes write an 8-bit screen, 1.0 the display's white, and the
 monitor decides how bright that is. An HDR display takes light in nits. `hdrOutput` (off) draws to one as Windows
 offers it, an scRGB surface - half floats, linear, sRGB's primaries, 1.0 being 80 nits and anything above allowed -
-when Windows runs the display in HDR and the Vulkan renderer draws (`hdr.rs`, `vk/mod.rs`; the window is made again
-when it changes; nothing on OpenGL). What changes is small and happens at two places. The tone curve is allowed past
-the paper white, `hdrPaperWhite` (200 nits, what Windows calls the SDR content brightness): Gran Turismo 7's runs
-with its peak at the display's (`hdrPeak`, 0 taking what the display reports), as Polyphony's `initializeAsHDR`, so
-the highlights roll off towards the peak instead of clipping at white; the canvas is half floats, and the particles,
-maru-chan and the ball add over it as before, within the white. The other curves and the console's own stay within
-white in SDR; under HDR they are stretched to the display's peak - each runs on the light over the range and its
-result is scaled back by it, so that what clipped at the white rolls off to the peak, the mid-grey match keeping the
-mid-tones at the paper white (`tonemap_grey`). Auto exposure runs over the whole range: its stages hold floats, its
-peak is quantised over the range, and it aims `hdrBrightness` (2) times its target - the highlights at twice the
-paper white by default, the rest of the way to the peak left to the curve's shoulder - and pulls only once they reach
-the display's peak. Then the last pass undoes the display's encoding and scales the paper white to its nits over 80.
+when Windows runs the display in HDR and the Vulkan or Direct3D 12 renderer draws (`hdr.rs`, `vk/mod.rs`; the window is made again
+when it changes; nothing on OpenGL). What changes is small and happens at two places, and the scene itself stays
+where SDR has it: the mid-tones keep their place, and only what SDR squeezed into its last stretch below white is let
+past it, as HDR is meant to be seen. The tone curve is allowed past the paper white, `hdrPaperWhite` (200 nits, what
+Windows calls the SDR content brightness), up to the display's peak (`hdrPeak`, 0 taking what the display reports):
+Gran Turismo 7's runs with its peak there, as Polyphony's `initializeAsHDR`, and Uchimura's Gran Turismo, the default,
+with its maximum brightness P there (`gt_uniforms`), as he made it for HDR - its toe and straight middle as in SDR,
+its shoulder further up. The other curves are made for SDR alone, and are stretched to the peak - each runs on the
+light over the range and its result is scaled back by it - the mid-grey match keeping mid-grey where it was
+(`tonemap_grey`); that changes their contrast a little (ACES's mid-tones come out 3% darker). The console's own stays
+within white. The canvas is half floats, and the particles, maru-chan and the ball add over it as before, within the
+white. Auto exposure meters as in SDR, in the display's encoded scale, its stages holding floats and its peak
+quantised over the encoded range (`Hdr::top`); it aims at its target times `hdrBrightness` (1) in light - 1 exposing
+the scene as SDR does, 2 twice as bright - and pulls only once the highlights reach the display's peak. Measured on the
+4th Wall's preview at 1000 and 2000 nits, the scene's log-mean and median match SDR's to the nit, and the highlights
+reach about 430 nits by day (7% of the picture past the paper white: the sun's glints, the wave's crests) and 470 at
+night: the XMB's light is not much brighter than its white, and a brighter display shows no more of it by itself. The
+last pass undoes the display's encoding, lifts the highlights, and scales the paper white to its nits over 80. The
+lift, `hdrHighlights` (0.5), is the artist's say over the headroom: over `hdrHighlightKnee` (0.8 paper whites) the
+light's brightest channel is raised to a power, eased in over the first stop, the others in step so the hue is kept,
+chosen so that twice the paper white, where the scene's brightest light sits (`HIGHLIGHT_REF`), lands that share of
+the way to the peak by ratio - 0 leaves it, 1 takes it to the peak - so that one setting uses the same share of a
+600, 1000 or 2000-nit display; `hdrHighlightMaxNits` (0, the peak) caps it. Under the knee nothing moves, and auto
+exposure meters the canvas before it, so the lift never pulls the exposure down. Measured in the real scRGB frame on
+a 1671-nit display at 0.5: the median as before to the nit, the log-mean 1% up, the brightest pixels at 660 nits by
+day and 1100 at night (1220 and 1670 at 1).
 The panel, the overlays and the settings window are drawn into an 8-bit layer and composited through the same scale,
 so they look as they do in SDR (a settings window over a system material stays SDR, as the material is). The panel's
 HDR section and the start-up line say what the display reports: HDR or SDR, its peak, what it holds over the whole
 screen, its black (`display.rs`, DXGI).
+
+A Vulkan driver may offer the HDR surface only on the displays it drives: NVIDIA's lists no HDR colour space for a
+display another driver presents, such as a virtual one. Direct3D 12's swapchain takes scRGB on any display Windows
+runs in HDR, so where Vulkan is offered none the HDR section says so and points to the Direct3D 12 renderer
+(`NAGARE_DEBUG_CAPS` lists what the surface offers). Trying it without an HDR monitor: a virtual display that Windows
+runs in HDR (the open Virtual Display Driver, with HDR+ and 10 bits), `--renderer d3d12` and `--at X,Y` to open the
+window there. Under HDR output `--shot` writes the frame as the display is sent it, a PFM of scRGB floats beside
+FILE.
 
 ## Metering overlay
 
@@ -903,17 +971,17 @@ does it as far as it bisects the way to the sun and the way to the eye - its nea
 breadth of the highlight there: a flat stretch of a fold turned just so shows a broad one, a tight curl a hair's
 breadth. Nothing of the stars is timed or kept from frame to frame: each frame the surface is read anew, so a star
 comes as a fold flattens into the light, slides as it rolls, and goes as it curls or turns away - the wave's motion
-and the sun's, and nothing else. At most **sunGlintStarCount** (24, up to 512), the brightest; **sunGlintStarSize** (3 % of the
+and the sun's, and nothing else. At most **sunGlintStarCount** (24, up to 512), the brightest; **sunGlintStarSize** (0.5 % of the
 screen's height) across at their brightest. They are as bright as the sun is up, the scene is faded in, and the
 wave's own brightness stands (the music's gain on it); at **sunGlintStars** 0 the surface is not even read.
-**sunGlintMaru** (1) puts one on Nagare-maru, where its glass turns the sun's light to the eye - on its rim towards
+**sunGlintMaru** (0, off by default) puts one on Nagare-maru, where its glass turns the sun's light to the eye - on its rim towards
 the sun, gliding as it rocks, as bright as its best face turns it - a sprite in maru-chan's pass.
 
 **The glare** (**sunGlintGlare**, 0.25; 0 off) is the other way to a star, and wholly the picture's own: the sun's
 highlight on the wave is drawn into a small buffer - each pixel as bright as its face turns the sun to the eye, that
 raised to **sunGlintGlareSharpness** (200) - kept only where it is broad enough (**sunGlintGlareBreadth**, 0.08: the
 share of the pixels round a place that have to be lit), and drawn out along a lens's lines into streaks
-(**sunGlintGlareRays**: 4 to 16, 8 by default, each two a line of streaks costing as much as the others; **sunGlintGlareLength**, 10 % of the screen's height each way), their tips tinged
+(**sunGlintGlareRays**: 4 to 16, 8 by default, each two a line of streaks costing as much as the others; **sunGlintGlareLength**, 20 % of the screen's height each way), their tips tinged
 as a rainbow, then added to the scene's light in the sun's colour. A star is then as big and as bright as the highlight
 that makes it and comes and goes with it, and a long thin highlight makes a long thin glare: nothing is placed,
 counted or timed. The buffer is sized so that the streaks are as many texels long whatever their length on the
@@ -926,12 +994,20 @@ default of 2 costs about 0.7 to 0.9 ms more a frame at 1080p than 1 does. Have t
 
 Four more, each with its own switch at 0, each subtle on purpose, all but the glass gone with the sun:
 
-- **Flakes** (**sunFlakes**, 0.5; 0 none): tiny mirrors fixed in the sheet, as the flakes in a car's paint, each with
+- **Flakes**, in three layers, each a set of its own with its own switch (**sunFlakeLayer1** to **3**) and its own
+  copy of the knobs below (layer 2's and 3's named with a 2 or a 3 after them: **sunFlakes2**, **sunFlakeDensity3**...),
+  laid out apart from one another - a layer's number goes into its cells' hash, the first's as the flakes always were
+  - and added up. Layer 1 is on, as below; layer 2 is on too, at **sunFlakes2** 0.1, **sunFlakeSharpness2** 100 and
+  **sunFlakeSpread2** 0: dim, broad glints of flakes that lie flat in the sheet, scattered along the sun's sheen; layer
+  3 is on, at **sunFlakes3** 0.05 times **sunFlakesOpacity3** 0.25, **sunFlakeSize3** 0.01, **sunFlakeSharpness3** 5 and
+  **sunFlakeSpread3** 0: faint, broad glints of flakes the size of a pixel. Each is the wave's mesh drawn again, and a layer at nothing is not drawn
+  at all. A layer's flakes (**sunFlakes**, 0.5, by steps of 0.01, times **sunFlakesOpacity**, 1, for finer ones still;
+  0 none): tiny mirrors fixed in the sheet, as the flakes in a car's paint, each with
   a lie of its own - the sheet's own face turned, by **sunFlakeSpread** (0.5), towards any way at all - flashing as
   far as it bisects the way to the sun and the way to the eye (**sunFlakeSharpness**, 5000). They are laid out in the
   sheet's own coordinates (a vertex's place in the mesh, from its index), one to a cell, so they move and turn with
   the sheet: their twinkling is the wave's motion and the sun's, and nothing is timed. The cells are sized for the
-  screen - about **sunFlakeDensity** (1000, up to 2000) across its height, however near or edge on the sheet is, two
+  screen - about **sunFlakeDensity** (1000, up to 20000, ten to a pixel at 2160 lines; the slider runs by ratio) across its height, however near or edge on the sheet is, two
   sizes of them fading into one another: past one to a pixel they cannot be told apart, and more is a finer shimmer
   - and a glint is a round dot of the screen, **sunFlakeSize** (0.05 % of its height, never drawn finer than about a
   pixel) across; **sunFlakeColour** (0.25) lets each stray from the sun's colour, as a pearl paint's do. Their numbers come
@@ -1123,10 +1199,14 @@ where they are on the screen, not through the camera.
   a 32:9 screen can be judged on any screen, in wallpaper mode too. Vulkan only: OpenGL draws straight into the
   window. The panel and the overlay stay the window's.
 - `fourthWallHdrPreview` previews an HDR display on this one: the tone curve runs for `fourthWallPreviewPeak`
-  (1000 nits), as it would for that display, and the picture is shown either with the paper white at this screen's
-  white - the highlights above it clip, which shows what the display would add - or with the peak brought down to
-  this screen's white, which dims the picture but shows how the highlights roll off. Neither is the HDR picture; both
-  are honest views of what the display would be sent. OpenGL can do the first, not the second.
+  (1000 nits), as it would for that display, and the picture is shown with the paper white at this screen's white -
+  the highlights above it clip, which shows what the display would add - or with the peak brought down to this
+  screen's white, which dims the picture but shows how the highlights roll off, or as a **heatmap of nits**: the
+  luminance in grey up to the paper white, then blue, cyan, green, yellow and red as it climbs towards the peak,
+  evenly by ratio (at a 1000-nit peak and a 200-nit white: blue just past the white, cyan at 300 nits, green at 450,
+  yellow at 670, red towards 1000),
+  and magenta at the peak itself. None is the HDR picture; each is an honest view of what the display would be sent.
+  OpenGL can do the first, not the other two.
 - `fourthWallWireframe` draws the wave's mesh as lines through the same camera, over the finished frame or on its
   own over black (the backdrop, the particles and maru-chan left out), at `fourthWallWireOpacity` (0.25): every
   `fourthWallWireStep`th of its 128 rows and columns (every one, the mesh as it is; every 8th where it merges into
@@ -1160,21 +1240,45 @@ shown and the next (chosen ahead, shuffled too) with the time left, the fade und
 
 ## Your firmware
 
-The Scene tab opens on **Firmware**: what Nagare reads of the console's own files, from the system software you
-installed in RPCS3 (`src/firmware.rs`, `scene/src/firmware.rs`). Nagare ships none of it and downloads none. RPCS3
-decrypts the update as it installs it, so `dev_flash`'s resources are plain files: Nagare holds no keys and decrypts
-nothing.
+The Scene tab opens on **Firmware**: what Nagare reads of the console's own files (`src/firmware.rs`,
+`scene/src/firmware.rs`), from Sony's system software update or from the one you installed in RPCS3. Nagare ships
+none of it.
+
+- **Download from Sony.** The button asks Sony's update server for the list a PS3 reads
+  (`fus01.ps3.update.playstation.net/.../us/ps3-updatelist.txt`; the update is the same for every region) and
+  downloads the `PS3UPDAT.PUP` it names, about 206 MB, over plain HTTP as Sony serves it - its hosts do not answer
+  for their own name over HTTPS - from `*.ps3.update.playstation.net` alone. It is held in memory and never written.
+  Only a version Nagare knows is downloaded (`pup/src/known.rs`: 2.53 to 4.93, from psdevwiki), and it has to be the
+  very file Sony published, by its size and SHA-1; only the files Nagare uses come out of it. The list comes over
+  plain HTTP too, so a version it names that Nagare doesn't know is refused before anything is downloaded: anyone on
+  the way could name one, and the file's own HMAC, whose key is public, would prove nothing. A later Sony release waits
+  for a Nagare that knows it, or for its file chosen under Update File. Once a firmware is read the button is
+  **Update from Sony**: it reads the list, and downloads only if Sony offers another version than the copy's (*Up to
+  date* beside the version says it doesn't). Windows only, as the updater is; nothing is asked of Sony until it is
+  clicked.
+- **An update file.** **Other Sources > Update File...** takes a `PS3UPDAT.PUP` you already have, of any version, and
+  takes the same files out of it. A copy taken from a file that is still there is taken from it again when a later
+  Nagare uses a file more.
+- **Taking the files out** is `nagare-pup` (`pup/`), written from psdevwiki's pages on the formats and not from any
+  other tool's code: the update file's own container, checked by its HMAC-SHA1 (`pup.rs`); the tar in it (`tar.rs`);
+  its `dev_flash_NNN` packages, Certified Files whose header opens under the package key and whose segments are
+  AES-128-CTR, each checked by its HMAC before it is inflated (`sce.rs`); and the tar of dev_flash's files inside each.
+  The keys are the ones psdevwiki publishes (`keys.rs`); the packages' ECDSA signature is not checked, as the file's
+  hash already says it is Sony's. A whole 4.93 comes apart in about half a second, its files the same to the byte as
+  RPCS3's install of it.
 
 - **Found by itself.** At a start with no firmware yet, Nagare looks where RPCS3 usually lives: unpacked a few folders
   into your Desktop, Downloads, Documents or Games, installed under Programs or Program Files, through Scoop, or in its
   config folder on Linux and macOS, and a folder's `config/vfs.yml` if it moves `dev_flash`. It reads only
-  folder names. **Choose folder...** takes an RPCS3 folder, a `dev_flash`, or anything inside one. **Look again**
-  searches afresh.
+  folder names. **Other Sources > RPCS3 Folder...** takes an RPCS3 folder, a `dev_flash`, or anything inside one;
+  **Look for RPCS3 Again** searches afresh. RPCS3 decrypts the update as it installs it, so its `dev_flash` holds
+  plain files.
 - **A copy of its own.** It copies only the files it reads, in the firmware's own layout, into
   `%LOCALAPPDATA%\Nagare\firmware\dev_flash\...` (on macOS `~/Library/Application Support/Nagare/firmware`, elsewhere
   `$XDG_DATA_HOME/nagare/firmware`). That folder is local app data: it stays on this machine and never roams. A start
-  reads the copy and writes nothing; Look again and Choose write a file only where it differs. **Forget** deletes the
-  copy. The config keeps where it came from (`firmware`), or false once forgotten.
+  reads the copy and writes nothing; each source writes a file only where it differs, and takes away those it lacks,
+  so that the copy is all of one version. **Forget** deletes the copy. The config keeps where it came from
+  (`firmware`: a folder, an update file, or the update's address), or false once forgotten.
 - **What it reads** so far is `vsh/resource/qgl/lines.qrc` - Nagare's fits of it are where it falls back without one:
   - its 24 month textures, drawn by the backdrop while **firmwareMonths** is on (the default, once a firmware is
     read): exact to the texel, where the fits are 0.4 to 3.2 levels of 255 off, about 1.5 to 2.5 levels on the
@@ -1192,13 +1296,33 @@ nothing.
   **uiSounds** is on: the cursor's tick as a scroll of the settings begins (after **uiSoundScrollIdleMs** still)
   and every **uiSoundScrollPt** points it goes on, and as a tab is picked; the option menu's as they open and cancel's
   as they close; and the system's ok and no (NG, "no good") as a firmware is read or not and as an update is found or
-  fails, while the settings show - and no as the Post or Resources tab turns its overlay on. Each reason has its own volume
+  fails, while the settings show - and ok as the Post or Resources tab turns its overlay on. Each reason has its own volume
   (**uiSoundScrollVolume**, **uiSoundTabVolume**, **uiSoundOpenVolume**, **uiSoundCloseVolume**,
   **uiSoundDoneVolume**, **uiSoundFailVolume**, **uiSoundOverlayVolume**), under **uiSoundVolume**, with a play button
   beside it. The play buttons - those and the boot sound's - wear the XMB's own play symbol, `audioplayer_plugin.rco`'s
   `tex_cp_play` (a GIM, decoded as it loads); without a firmware, a plain triangle. They are quiet, as the console's are: **uiSoundVolume**
   takes them up to four times louder. One thread mixes them into a short WASAPI stream (**uiSoundLeadMs** ahead), open
   only from the first sound to **uiSoundIdleSec** after the last.
+
+  And `vsh/resource/coldboot.raf`, the boot logo, while **firmwareBootLogo** is on: the console's scene for it -
+  six planes (the logo, its glow and its footer, in an HD and an SD size), a camera, a point light - its textures and
+  its script, which `scene/src/raf.rs` reads and runs as `raf.sprx` does, through an interpreter of the VSMX bytecode
+  it is compiled to. Its four timers fade the logo in, sweep the light across it, bring the footer out of its glow and
+  fade it all away, from 1.5 s to 5.5 s into the XMB's start, over which `scene/src/bootlogo.rs` draws it after the
+  particles, lit by `sce01` re-authored, on all three renderers. Its glow and its fade follow `raf.sprx`'s bezier with
+  the console's fault in it: the routine reads the second control point's x where its y belongs, so every bezier ends
+  at the slope of a line, in 2.70, where `raf.sprx` first appears, and in 4.93, the two versions read. **bootLogoCurve**
+  shows it either way: *As shipped* (the default) or *As designed*, the curve the script's numbers describe. The script reads the video output (**videoOutput**: 480 lines draw the
+  SD planes) and the frame's aspect. A script that asks for what the interpreter does not know is refused whole as the
+  firmware is read, and nothing is drawn. Without a firmware there is no logo: its textures are the firmware's.
+
+  Scene's **Boot logo** (`raf::customised`) moves it and changes whose it is. **bootLogoAlign** sits it on the right,
+  as the console does, in the centre or on the left; the actors are moved before the script starts, and the script
+  places its light by the logo, so the sweep moves with it. **bootLogoImage** *Yours* plays a PNG of your own in the
+  logo's place: Choose an Image copies it beside the config as `boot-image.png`; it is fitted into the logo's 2:1
+  planes on the same side, drawn in its own colours with its alpha lit by `sce01` as the console's mask is, its glow a
+  blurred copy of its shape, and the footer left out. The scene, its light and its timing stay coldboot.raf's, so it
+  needs your firmware too. Under `--test` an image is read only from where `NAGARE_BOOT_IMAGE` points.
 
   `vsh/etc/version.txt` gives the version the panel shows.
 - **Tests.** `--test` reads no firmware unless `--firmware DIR` names one, read where it lies and never copied, so
@@ -1214,9 +1338,18 @@ regression shots (`cargo xtask shots`) keep the XMB's start, whatever the defaul
 config (or `--set`) before the first frame, and it applies wherever the start plays again: after the epilepsy
 warning, the benchmark or the card.
 
+**A clean slate.** The scene runs behind the warning, the benchmark and the card, which also gets every shader built
+while the screen is black. When the XMB's start plays again after them, the scene starts over as at launch: the wave's
+lines and lattice, the star dust, the scene's sets and their fades (each parameter back to where it stood at launch),
+the backdrop's moments and its eases, auto exposure, the sun, its clouds and its glints, maru-chan, the lanterns, the
+disco ball, the music's response, the boot logo, the noise and the grain - on a clock of its own, started again from 0.
+What follows is the start without them, to the frame: in a test, to the byte, on every renderer. Values set by hand
+and locks stay as they are, and so do the renderer and the input. The fresh simulations are made ahead, on a thread,
+while the warning or the intro shows, so the start over holds no frame (`restart_scene`).
+
 As the XMB's start lets go of the clock, the backdrop leaves the start's 10:00 for the real time - and the sun crosses
 the sky. The console makes that hand-over as every tick of its clock, over a second, by a smoothstep. **startSunSec**
-(4 s) and **startSunCurve** (*easeInOutQuint*; *easeInOutExpo*, or *Smoothstep*, the console's) take it slower: the
+(7 s) and **startSunCurve** (*easeInOutQuint*; *easeInOutExpo*, or *Smoothstep*, the console's) take it slower: the
 backdrop eases from its picture of 10:00 into the real time's, and the sun glint's sun slides along with it. The
 clock's ticks wait until it is over. The console-look shots set them back to 1 s and the smoothstep.
 
@@ -1419,8 +1552,20 @@ mesh (512 KB) and the particles' pool there between frames. The overlay shows wh
 The Resources tab's **renderer** (or `--renderer` for a run) draws the scene with Vulkan, the default, through
 [wgpu](https://wgpu.rs) - on macOS, which has no Vulkan of its own, with Metal; with OpenGL, the original renderer; or
 with **Software**, Nagare's own renderer on the CPU (`scene/src/soft/`), with no graphics device at all - a fallback for
-a PC whose GPU draws neither, which the app also falls to when both fail. Changing it makes the window and its renderer
+a PC whose GPU draws none of them, which the app also falls to when they all fail. Changing it makes the window and its renderer
 again, behind the icons again if the scene was there; the wave, the particles and the backdrop go on where they were.
+
+**Direct3D 12** (Windows) is the Vulkan renderer through wgpu's Direct3D 12 backend: the same code, the same programs,
+which naga translates to HLSL, and everything the Vulkan renderer has - supersampling, HDR, the 4th Wall's displays.
+Its reason to be is HDR: DXGI's swapchain takes scRGB on any display Windows runs in HDR, where a Vulkan driver may
+offer it only on the displays it drives (above, HDR). It draws what Vulkan draws to within a few steps in 255, but
+for two things: wgpu has no double precision on Direct3D 12, so spline.elf on the GPU runs in single precision, as
+on a GPU without doubles; and the particles on the GPU drift apart from Vulkan's within seconds, the two compilers
+rounding the task's trigonometry differently - with the particles on the CPU, a frame at 25 s differs from Vulkan's
+by 0.01 of a step on average. Its start takes about a second longer (2.0 s against 1.0, on an NVIDIA GPU), and NVIDIA's driver
+turns each program into the GPU's code the first time it is drawn with, so the first frames, and the first frame of
+something new (the sun coming in), are held up - 0.4 to 0.7 s at the start, 0.1 s for the sun - where Vulkan's driver
+takes milliseconds; DXC in place of FXC changes nothing there. Paced at 60 fps the two cost alike.
 
 The software renderer draws the scene to within a step of Vulkan: the backdrop, the wave with the app's lights on and
 through it, the light in the water, the sun's own light, the glare or the bloom, the tonemappers, the particles, the
@@ -1458,12 +1603,23 @@ spots, renderScale above 0.5, the sun's flakes, caustics and glare, the exponent
 instead), the light in the water's detail above 128, and maru-chan's smoke - plain puffs, no more than **softwareLiteSteam** (12 of maruSteam's 69). The
 panel strikes those settings through and says so at its top.
 
-**When one fails.** The renderer asked for is tried first, then the others in turn: Vulkan, OpenGL, software. A
-renderer fails when it cannot start - no device, a driver that takes no program (every resource is made under wgpu's
-error scopes; OpenGL's start-up, panics and all, is caught) - and, under Vulkan, when its device is lost or reports an
-error while drawing: the next one takes over at once. spline.elf on the GPU is made apart: where it cannot run, the CPU
+**Shader checks.** Under Vulkan and Direct3D 12 wgpu would write a safety net into every shader - a counter on each
+loop, bounds on each read, a guard on each division - which costs some 8% of the GPU's time a frame. Nagare's shaders
+are its own (the GL renderer's very text) and need none, so they are made without it. **shaderChecks** (Resources >
+Graphics, off) puts it back, for trying a new effect: a loop that never ends or a read past its data is then caught
+rather than left to the driver. Changing it starts the renderer again; `NAGARE_SHADER_CHECKS` turns it on from the
+environment. With it on, Vulkan's frames are those of 0.2.0's build to the byte.
+
+**Switching renderers behind the icons.** A renderer switched (Resources, a fallback, HDR output or shaderChecks
+changed) makes the window again. Behind the icons the old window stays up, its last frame in it and its renderer idle,
+until the new one has drawn its first frame - at most 10 s - so the desktop's own wallpaper never shows in between.
+
+**When one fails.** The renderer asked for is tried first, then the others in turn: Vulkan, Direct3D 12 (Windows),
+OpenGL, software. A renderer fails when it cannot start - no device, a driver that takes no program (every resource is
+made under wgpu's error scopes; OpenGL's start-up, panics and all, is caught) - and, under Vulkan or Direct3D 12, when
+its device is lost or reports an error while drawing: the next one takes over at once. spline.elf on the GPU is made apart: where it cannot run, the CPU
 builds the wave, and only it. The panel's top says, in amber, what failed and what draws. `NAGARE_FAIL` makes them
-fail on purpose, to try this: `vulkan`, `opengl`, `software`, `gpuwave`, `lost` (the device two seconds in), `lostonce` (only the first device, so that the renderer's return can be watched;
+fail on purpose, to try this: `vulkan`, `d3d12`, `opengl`, `software`, `gpuwave`, `lost` (the device two seconds in), `lostonce` (only the first device, so that the renderer's return can be watched;
 `NAGARE_RETRY_SEC` shortens the 5 minutes before it is tried again) or
 `panic` (the whole app three seconds in, for the watchdog), separated by commas. `NAGARE_STOP=SEC[,SEC...]` stops the scene as the GPU's memory running out stops it - the renderer dropped and made again, the simulations kept - and brings it back in the same tick, at those scene seconds, under `--test` too: what has to cross a stop (the particle pool the GPU ran) can be checked to the frame. `NAGARE_SUBFRAMES=n` checks the motion blur's sub-frames (see Motion blur), and `NAGARE_PANEL_SCROLL=points` holds the panel scrolled that far down, to shoot a part of it.
 
@@ -1536,13 +1692,14 @@ seconds, not the wall's.
 | `--test-date T`    | The date and time the scene starts at, as `2026-01-10T07:00:00`.                           |
 | `--test-dt S`      | The seconds each frame moves the clock on.                                                 |
 | `--size WxH`       | The window's size in pixels.                                                               |
+| `--at X,Y`         | Where the window opens: its top-left corner in the desktop's pixels, on another monitor for one (an HDR one, to try `hdrOutput`). |
 | `--set KEY=VALUE`  | Sets any numeric setting by its panel name (`glareMode=0`, `tonemap=2`), as if by hand, and locks it if the theme writes it (`exposure=0.3`), so that it holds; `musicPlaying=1` sets the scene's music playing, as the panel's Music does (for the music theme, the disco ball). |
-| `--shot SEC=FILE`  | Saves the frame drawn at that scene time as a PNG (the scene, and the panel with `--ui`, without the overlay). Repeatable. |
-| `--exit-after SEC` | Exits at that scene time.                                                                  |
+| `--shot SEC=FILE`  | Saves the frame drawn at that time into the run as a PNG (the scene, and the panel with `--ui`, without the overlay). Repeatable. Under HDR output, the frame as the display is sent it - scRGB, linear, 1.0 being 80 nits - as a PFM beside FILE (FILE with .pfm), floats a PNG cannot hold; the panel is left out, drawn in its own layer after. |
+| `--exit-after SEC` | Exits at that time into the run.                                                           |
 | `--report FILE`    | On exit, writes each stage's CPU time and each pass's GPU time (mean, median, 95th and 99th percentiles, worst), the process's CPU time and each thread's, and each frame's interval and stages (`each_frame`, where a spike lands), as JSON, and prints a summary. Where the GPU counts it (Vulkan's pipeline statistics, OpenGL's ARB_pipeline_statistics_query), `gpu_work` adds each pass's work, a frame's mean: vertex and fragment shader invocations, primitives drawn and compute invocations - counts, which the GPU's clocks cannot change as they change its times, though they do not see the work inside a shader's loops. |
 | `--warmup SEC`     | The scene seconds left out of the report at the start (1).                                 |
-| `--set-at SEC:KEY=VALUE` | Sets one at that scene time, as the panel would (`renderer=1` switches to Vulkan mid-run; `musicPlaying` too; `sequence=N` starts a boot sequence, N its place in the Sequence dropdown, 1 the XMB's start). Repeatable. |
-| `--renderer API`   | Draws with Vulkan, OpenGL or software.                                                     |
+| `--set-at SEC:KEY=VALUE` | Sets one at that time into the run, as the panel would (`renderer=1` switches to Vulkan mid-run; `musicPlaying` too; `sequence=N` starts a boot sequence, N its place in the Sequence dropdown, 1 the XMB's start). Repeatable. |
+| `--renderer API`   | Draws with Vulkan, Direct3D 12 (`d3d12`, Windows), OpenGL or software.                     |
 | `--ui`             | Shows the panel in a test.                                                                 |
 
 ```bash
@@ -1575,10 +1732,11 @@ percent. `cargo xtask pgo` builds with profile-guided optimisation:
    riding the wave and the lanterns; the music, the disco ball, motion blur's sub-frames and the 4th Wall; under
    OpenGL, Vulkan and the software renderer, lite and whole - and, with `NAGARE_FIRMWARE` set, the panel in the
    firmware's Rodin;
-3. LLVM merges what they recorded into `pgo\nagare.profdata`, with the compiler that recorded it in
-   `pgo\nagare.profdata.txt` (`cargo xtask pgo-merge`; it needs `rustup component add llvm-tools`, which
-   `rust-toolchain.toml` lists);
-4. the release build is optimised with it (`cargo xtask pgo-build`).
+3. LLVM merges what they recorded into `pgo\nagare.profdata`, with the compiler that recorded it and a fingerprint
+   of the code it was recorded on (`src`, `scene/src` and `pup/src`, line ends aside) in `pgo\nagare.profdata.txt`
+   (`cargo xtask pgo-merge`; it needs `rustup component add llvm-tools`, which `rust-toolchain.toml` lists);
+4. the release build is optimised with it (`cargo xtask pgo-build`), which warns - on the run, under GitHub Actions -
+   when the compiler or the code differs from what the note says (`cargo xtask pgo-check` says the same alone).
 
 The main thread's CPU work per frame, at 60 fps on 1280 × 720, four runs each:
 
@@ -1604,15 +1762,17 @@ The build tasks are a small Rust program, `xtask/` (standard library only), whic
 
 | Task | What it does |
 | --- | --- |
-| `cargo xtask build` | the quick release build (thin LTO) |
-| `cargo xtask check` | what CI checks: clippy for Windows, Linux and macOS, warnings as errors, then the tests |
+| `cargo xtask build` | the quick release build (no LTO, 16 codegen units, incremental) |
+| `cargo xtask check` | what CI checks: the third-party notices (`notices --check`), clippy for Windows, Linux and macOS, warnings as errors, then the tests |
 | `cargo xtask pgo` | the whole PGO pass above, about 20 minutes; or step by step: `pgo-instrument`, `pgo-train [SECONDS]`, `pgo-merge`, `pgo-build` |
+| `cargo xtask pgo-check` | whether `pgo\nagare.profdata` fits this build: the compiler, and the code it was recorded on |
+| `cargo xtask notices [--check]` | `notices\THIRD-PARTY-NOTICES.txt` made again: the licences of the crates the shipped exes are built from, and of the code ported into Nagare, which the installer and the portable zip carry beside `LICENSE.txt`. It is made with [cargo-about](https://github.com/EmbarkStudios/cargo-about) (`cargo install --locked --features cli cargo-about@0.9.3`), offline, from `notices\about.toml` (which crates, which licences are accepted, and egui's fonts' licence files, by checksum) and `notices\template.hbs`, and committed; any warning of cargo-about's fails it. `--check` needs no cargo-about: it says whether the file was made from `Cargo.lock` as it is, and CI and `check` fail when not |
 | `cargo xtask installer [--no-build] [--install]` | the installer, from a fresh build or (`--no-build`) the exes already built; `--install` installs it silently |
 | `cargo xtask shots DIR [--exe EXE] [-- ARGS...]` | the regression shots across the renderer/scene matrix (OpenGL, Vulkan and Vulkan supersampled, plus the day, music, Season Pass and disco variants), at 6 s and 25 s |
 | `cargo xtask compare DIR1 DIR2` | two shots folders compared byte for byte |
 | `cargo xtask wavediff [--particles] [A B]` | CPU vs GPU as raw data: the wave mesh (`gpuWave`), or with `--particles` the particle pool (`gpuParticles`); with no files runs both under Vulkan and reports the difference; with two dump files diffs those |
-| `cargo xtask perf DIR [--exe EXE] [--seconds S] [--clock MHZ] [--no-lock] [-- ARGS...]` | each stage's CPU and each pass's GPU cost: Vulkan and OpenGL, each as a `--test` run (vsync off, the frame's pure work) and a `--window` run (real pacing), 15 s at 1920x1080, the reports into DIR and each table printed. Locks the GPU's clocks at their maximum first (`sudo nvidia-smi --lock-gpu-clocks`) and puts them back after, whatever happens - left to the driver, a scene this light sits at about half the clock, every pass taking ~3x longer and jittering with it, so runs would not compare; `--clock MHZ` locks them there instead, `--no-lock` measures as the driver clocks. The runs take a copy of the config (with `machine.json`, so no first-start benchmark runs), the panel hidden - never the user's own, since a run that is not a test autosaves what `--set` gives it. Quit Nagare first: the runs would share the GPU with it. `perf --reset` puts the clocks back after a run cut short |
-| `cargo xtask ready` | everything before a commit: `check`, `pgo`, then `installer --no-build --install` |
+| `cargo xtask perf DIR [--exe EXE] [--seconds S] [--clock MHZ] [--no-lock] [-- ARGS...]` | each stage's CPU and each pass's GPU cost: Vulkan and OpenGL, each as a `--test` run (vsync off, the frame's pure work) and a `--window` run (real pacing), 15 s at 1920x1080, the reports into DIR and each table printed. Locks the GPU's clocks first, in the middle of the card's own table of clocks, where they hold steady whatever the load (`sudo nvidia-smi --lock-gpu-clocks`), and puts them back after, whatever happens - left to the driver, a scene this light sits at about half the clock, every pass taking ~3x longer and jittering with it, so runs would not compare; `--clock MHZ` locks them there instead, `--no-lock` measures as the driver clocks. The runs take a copy of the config (with `machine.json`, so no first-start benchmark runs), the panel hidden - never the user's own, since a run that is not a test autosaves what `--set` gives it. Quit Nagare first: the runs would share the GPU with it. `perf --reset` puts the clocks back after a run cut short |
+| `cargo xtask ready` | everything before a commit: `notices`, `check`, `pgo`, then `installer --no-build --install` |
 
 A Nagare running from `target\release` would lock its exe against the build; the tasks move such an exe aside (to
 `.old`, where it keeps running) rather than stopping it.
@@ -1658,6 +1818,8 @@ source of truth: the constants, and the comments naming their firmware addresses
 | `src/display.rs`          | the app's own: what the display reports through DXGI           |
 | `scene/src/tonemap_gt7.rs` | the app's own: Gran Turismo 7's tone mapping, baked to a LUT  |
 | `scene/src/warning.rs`     | the app's own: the photosensitive epilepsy warning            |
+| `scene/src/raf.rs`         | `raf.sprx`: RAF scenes and their VSMX scripts, the boot logo  |
+| `scene/src/bootlogo.rs`    | `raf.sprx`'s `sce01`: the boot logo's draw (GL; Vulkan, CPU)  |
 | `scene/src/intro.rs`       | the app's own: the first start's benchmark screen and card    |
 | `src/machine.rs`           | the app's own: the drivers seen and the benchmark's result    |
 | `scene/src/antialias.rs`   | the app's own: FXAA, and supersampling under Vulkan           |
@@ -1665,11 +1827,12 @@ source of truth: the constants, and the comments naming their firmware addresses
 | `src/wallpaper.rs`         | the desktop embedding (Windows only)                         |
 | `src/tray.rs`              | the tray icon (Windows only)                                 |
 | `src/autostart.rs`         | the app's own: Start with Windows, for an installed copy     |
+| `src/blank.rs`             | the app's own: every window made hidden, dark-titled and shown black, never white, while its renderer starts |
 | `src/settings_window.rs`   | the app's own: the settings in a window of their own         |
 | `src/extra.rs`            | the app's own: the other monitors' windows, and the pretended one |
 | `src/media.rs`             | the app's own: the system's media sessions, for autoMusic    |
 | `scene/src/audio.rs`       | the app's own: listening to the output in the music scene    |
-| `src/presence.rs`          | the app's own: the session locked or the display off (Windows only) |
+| `src/presence.rs`          | the app's own: the session locked (or locked before Nagare started in it) or the display off (Windows only) |
 | `src/neighbour.rs`         | the app's own: other programs' conditions (Windows only)     |
 | `scene/src/cpu.rs`         | the app's own: where the threads run, and what each costs    |
 | `scene/src/blur.rs`        | the app's own: the settings' blurred background              |

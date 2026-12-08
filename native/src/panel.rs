@@ -152,10 +152,18 @@ pub struct Actions {
     pub warning_now: bool,
     /// The boot sound played at once: Scene's Start, Play the boot sound.
     pub boot_sound_now: bool,
+    /// Scene's Boot logo: the file picker opened, and the image removed.
+    pub boot_image_choose: bool,
+    pub boot_image_remove: bool,
     /// Scene's Firmware: the folder picker, Look again, Forget.
     pub firmware_choose: bool,
     pub firmware_find: bool,
     pub firmware_forget: bool,
+    /// The Firmware block's Download from Sony, and its Update File.
+    pub firmware_download: bool,
+    pub firmware_update_file: bool,
+    /// The Network settings changed, for requests to follow and network.json to keep.
+    pub network_commit: bool,
     /// The benchmark run again (Resources' Graphics) - Some(true) the 5-second one, Some(false) the 10-second one - and
     /// the intro's card played now (Scene's First start).
     pub benchmark: Option<bool>,
@@ -181,6 +189,9 @@ impl Actions {
         self.firmware_choose |= other.firmware_choose;
         self.firmware_find |= other.firmware_find;
         self.firmware_forget |= other.firmware_forget;
+        self.firmware_download |= other.firmware_download;
+        self.firmware_update_file |= other.firmware_update_file;
+        self.network_commit |= other.network_commit;
         self.disco_now |= other.disco_now;
         self.lanterns_now |= other.lanterns_now;
         self.pretend_monitor |= other.pretend_monitor;
@@ -224,6 +235,8 @@ pub struct Header<'a> {
     /// knobs only it has.
     pub display: String,
     pub vulkan: bool,
+    /// Why HDR output, asked for, is not drawn on this HDR display: the renderer had no HDR surface for it.
+    pub hdr_unmet: Option<&'static str>,
     /// Whether the software renderer draws, which has no metering overlay.
     pub software: bool,
     /// The metering overlay (metering.rs), on or off.
@@ -244,6 +257,9 @@ pub struct Header<'a> {
     pub media: &'a str,
     /// The user's own firmware, as found and read (firmware.rs).
     pub firmware: &'a crate::firmware::Firmware,
+    /// Scene's Boot logo: the line shown of the user's image (empty for none read yet), and whether its picker is open.
+    pub boot_image: &'a str,
+    pub boot_image_picking: bool,
     /// What listening to the music hears, a line.
     pub audio: &'a str,
     /// Whether the scene is behind the desktop icons, and whether the panel fills a settings window of its own.
@@ -270,10 +286,16 @@ pub struct Header<'a> {
     /// Software Update: whether it checks by itself, what it is doing, and whether that names the releases' page,
     /// for a copy that cannot install an update itself.
     pub update_auto: &'a mut bool,
+    /// updateChannel: 0 the stable tag, 1 the newest release.
+    pub update_channel: u8,
+    /// The Network settings, as the panel edits them (net.rs).
+    pub network: &'a mut crate::net::Network,
     pub update_status: &'a str,
     pub update_link: bool,
     /// The version downloaded and checked, waiting for Install now, if one is.
     pub update_ready: Option<String>,
+    /// The highlights of the version found, from its signed manifest: shown under the status while it waits.
+    pub update_notes: Vec<String>,
 }
 
 /// What the header's own buttons ask for.
@@ -289,6 +311,8 @@ struct HeaderActions {
     reveal_gpu: bool,
     reveal_config: bool,
     autostart: Option<bool>,
+    /// Software Update's channel, picked.
+    update_channel: Option<u8>,
 }
 
 pub struct Panel {
@@ -315,7 +339,6 @@ pub struct Panel {
     /// scrolls down counted, and when the last one moved it.
     pub scroll_hint: bool,
     /// How wide Software Update's controls were last laid out, in points: they share the top row while it has room.
-    update_width: f32,
     scroll_last: f32,
     /// Scrolling since the cursor's last tick, in points, and the offset it was measured from (ui_sound.rs).
     tick_scroll: f32,
@@ -416,7 +439,6 @@ impl Panel {
             streamer: false,
             gpu_revealed: false,
             scroll_hint: true,
-            update_width: 420.0,
             scroll_last: 0.0,
             tick_scroll: 0.0,
             tick_from: None,
@@ -728,67 +750,44 @@ impl Panel {
             }
             let out = scroll.show(ui, |ui| {
                 brand(ui, &mut self.title, &mut self.link_asked);
-                ui.separator();
-                let mut update_below = false;
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let (hide, hint) = if standalone {
-                        ("Close", "Close the settings; right-click the desktop and pick the gear to open them again")
-                    } else {
-                        ("Hide (H)", "Hide the panel; H, or right-clicking the scene and picking the gear, brings it back")
-                    };
-                    if ui.button(hide).on_hover_text(hint).clicked() {
-                        actions.hide_ui = true;
-                    }
                     let (label, hint) = if is_wallpaper {
-                        ("Back to a window", "Take the scene from behind the desktop icons, back into a window.\nCtrl+Alt+Shift+W does it too.")
+                        ("Back to a Window", "Takes the scene from behind the desktop icons, back into a window.\nCtrl+Alt+Shift+W does it too.")
                     } else {
-                        ("Set as wallpaper", "Put the scene behind the desktop icons, on this window's monitor.\nCtrl+Alt+Shift+W brings it back as a window.")
+                        ("Set as Wallpaper", "Puts the scene behind the desktop icons, on this window's monitor.\nCtrl+Alt+Shift+W brings it back as a window.")
                     };
                     if wallpaper_available && ui.button(label).on_hover_text(hint).clicked() {
                         actions.wallpaper = true;
                     }
-                    ui.label(RichText::new(format!("{fps:.0} fps")).weak());
-                    // Software Update, at the row's right end - or on a row of its own, below, where this one is too
-                    // narrow for it.
-                    if ui.available_width() >= self.update_width + ui.spacing().item_spacing.x {
-                        let (picked, width) = software_update(ui, header.update_auto, native.update_channel.round() as u8, &mut actions);
-                        self.update_width = width;
-                        if let Some(p) = picked {
-                            self.native.set("updateChannel", p as f64, native);
-                        }
+                    let hide = if standalone {
+                        egui::Button::new("Close")
                     } else {
-                        update_below = true;
+                        egui::Button::new("Hide").shortcut_text(RichText::new("H").weak())
+                    };
+                    let hint = if standalone {
+                        "Closes the settings. Right-click the desktop and pick the gear to open them again"
+                    } else {
+                        "Hides the settings. H, or right-clicking the scene and picking the gear, brings them back"
+                    };
+                    if ui.add(hide).on_hover_text(hint).clicked() {
+                        actions.hide_ui = true;
                     }
-                });
-                if update_below {
-                    ui.horizontal(|ui| {
-                        let (picked, width) = software_update(ui, header.update_auto, native.update_channel.round() as u8, &mut actions);
-                        self.update_width = width;
-                        if let Some(p) = picked {
-                            self.native.set("updateChannel", p as f64, native);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{fps:.0} fps")).weak()).on_hover_text("Frames drawn in the last second");
+                        if let Some(version) = &header.update_ready {
+                            ui.add_space(8.0);
+                            link(ui, "What's New", &crate::update::release_page(version), &mut self.link_asked);
+                            if ui
+                                .button(RichText::new(format!("Install Nagare {version}")).strong())
+                                .on_hover_text("Nagare closes for a few seconds, then starts again, settings and all")
+                                .clicked()
+                            {
+                                actions.install_update = true;
+                            }
                         }
                     });
-                }
-                if !header.update_status.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(version) = &header.update_ready {
-                                link(ui, RichText::new("What's new").small(), &crate::update::release_page(version), &mut self.link_asked);
-                                if ui
-                                    .small_button("Install now")
-                                    .on_hover_text("Install the downloaded update now: Nagare closes for a few seconds, then starts again, settings and all")
-                                    .clicked()
-                                {
-                                    actions.install_update = true;
-                                }
-                            }
-                            if header.update_link {
-                                link(ui, RichText::new("the releases' page").small(), crate::update::RELEASES_PAGE, &mut self.link_asked);
-                            }
-                            ui.label(RichText::new(header.update_status).weak().small());
-                        });
-                    });
-                }
+                });
                 ui.separator();
                 let exposure = wave.exposure;
                 if !self.streamer {
@@ -801,7 +800,10 @@ impl Panel {
                     ui.ctx().request_repaint_after(left);
                 }
                 let knob = ae_knob(native);
-                let pressed = header_controls(ui, header, native.ae_enabled != 0.0, hide_gpu, knob.as_ref(), self.highlight, self.locked, live.as_ref());
+                let pressed = header_controls(ui, header, native.ae_enabled != 0.0, hide_gpu, knob.as_ref(), self.highlight, self.locked, live.as_ref(), &mut actions, &mut self.link_asked);
+                if let Some(p) = pressed.update_channel {
+                    self.native.set("updateChannel", p as f64, native);
+                }
                 self.lock_overlays(&pressed, *header.perf_level, *header.metering);
                 self.gpu_revealed |= pressed.reveal_gpu;
                 if let (Some(v), Some(k)) = (pressed.ae_target, &knob) {
@@ -869,7 +871,7 @@ impl Panel {
                     let enhancements: Vec<&Section> = NATIVE_LAYOUT.iter().filter(|s| s.tab == tab && s.section != crate::settings::FROM_FIRMWARE).collect();
                     let console_first = tab == "Scene" && !enhancements.is_empty();
                     if tab == "Scene" {
-                        firmware_status(ui, header.firmware, &mut actions, &mut self.link_asked);
+                        firmware_status(ui, header.firmware, &mut actions);
                         if let (Some(section), crate::firmware::Status::Found(..)) = (NATIVE_LAYOUT.iter().find(|s| s.section == crate::settings::FROM_FIRMWARE), &header.firmware.status) {
                             sliders(ui, section, "", NATIVE_META, &mut self.native, native, &held, live.as_ref(), &mut self.scroll_to);
                         }
@@ -898,11 +900,14 @@ impl Panel {
                             if section.keys[0] == "hdrOutput" {
                                 ui.label(RichText::new(&header.display).weak().monospace());
                                 if !header.vulkan {
-                                    ui.label(RichText::new("Vulkan only: the OpenGL renderer draws into the window's 8 bits").weak().small());
+                                    ui.label(RichText::new("Vulkan and Direct3D 12 only: the OpenGL renderer draws into the window's 8 bits").weak().small());
+                                }
+                                if let Some(why) = header.hdr_unmet {
+                                    ui.label(RichText::new(why).color(AMBER).small());
                                 }
                             }
                             if section.keys[0] == "fourthWallDisplayWidth" && !header.vulkan {
-                                ui.label(RichText::new("Vulkan only, but for the first preview: the OpenGL renderer draws straight into the window, so it cannot draw another display's size, nor bring an HDR peak down to this screen's white").weak().small());
+                                ui.label(RichText::new("Vulkan and Direct3D 12 only, but for the first preview: the OpenGL renderer draws straight into the window, so it cannot draw another display's size, nor bring an HDR peak down to this screen's white").weak().small());
                             }
                             if section.keys[0] == "noiseEnabled" && native.noise_enabled != 0.0 && native.noise_mode.round() == 1.0 {
                                 ui.horizontal_wrapped(|ui| {
@@ -946,6 +951,29 @@ impl Panel {
                                 ui.add_space(4.0);
                                 if ui.button("Float now").on_hover_text("Sets a fleet of lanterns adrift now, whatever the calendar: as many as lanternCount, one after another").clicked() {
                                     actions.lanterns_now = true;
+                                }
+                            }
+                            if section.keys[0] == "bootLogoImage" {
+                                ui.add_space(4.0);
+                                let there = crate::boot_image::present();
+                                ui.horizontal(|ui| {
+                                    let label = if there { "Choose Another..." } else { "Choose an Image..." };
+                                    let hint = "A PNG, transparent wherever it should show nothing. Nagare keeps its own copy, beside the config";
+                                    if ui.add_enabled(!header.boot_image_picking, egui::Button::new(label)).on_hover_text(hint).clicked() {
+                                        actions.boot_image_choose = true;
+                                    }
+                                    if there && ui.button("Remove").on_hover_text("Deletes Nagare's copy. The console's logo plays again").clicked() {
+                                        actions.boot_image_remove = true;
+                                    }
+                                });
+                                let line = match (there, header.boot_image.is_empty()) {
+                                    (_, false) => header.boot_image.to_string(),
+                                    (true, true) => crate::boot_image::FILE.to_string(),
+                                    (false, true) => "No image chosen".to_string(),
+                                };
+                                ui.label(RichText::new(line).weak().small());
+                                if !matches!(header.firmware.status, crate::firmware::Status::Found(..)) {
+                                    ui.label(RichText::new("Needs your firmware: the scene, its light and its timing are coldboot.raf's").weak().small());
                                 }
                             }
                             if section.keys[0] == "startTransition" {
@@ -1091,7 +1119,7 @@ impl Panel {
         let mut rows: Vec<(String, &'static str, &'static str)> = Vec::new();
         // Without a firmware the backdrop and the sparkles are Nagare's fits of its textures.
         if !firmware {
-            rows.push(("no firmware: fitted backdrop and sparkles".to_string(), "Scene", ""));
+            rows.push(("no firmware: fitted backdrop and sparkles, no boot logo".to_string(), "Scene", ""));
         }
         let place = |layout: &'static [Section], key: &str| layout.iter().find(|s| s.keys.contains(&key)).map(|s| (s.tab, s.section));
         let shown = |meta: Option<&Meta>, v: f64| match meta.and_then(|m| m.options.and_then(|o| o.iter().find(|(x, _)| (x - v).abs() < 1e-9))) {
@@ -1401,21 +1429,31 @@ impl Title {
 /// The console's settings' heading.
 /// The Scene tab's Firmware: which of the user's own firmware Nagare reads, where it came from, and the buttons that
 /// change it.
-fn firmware_status(ui: &mut egui::Ui, f: &crate::firmware::Firmware, actions: &mut Actions, asked: &mut Option<String>) {
-    use crate::firmware::{show, Status};
+fn firmware_status(ui: &mut egui::Ui, f: &crate::firmware::Firmware, actions: &mut Actions) {
+    use crate::firmware::{is_download, is_update_file, show, Status};
     ui.add_space(4.0);
     ui.label(RichText::new("Firmware").size(20.0).strong()).on_hover_text(
-        "The console's own files, from the system software you installed in RPCS3. Nagare copies the few it uses into its local app data, in the firmware's own folders, and reads them there - so RPCS3 can move or go. Nothing is downloaded, uploaded or shared",
+        "The console's own files, from Sony's system software update or the one you installed in RPCS3. Nagare keeps the few it uses in its local app data, in the firmware's own folders, and reads them there. Nothing is uploaded or shared, and Sony's servers are asked for nothing until you click Download from Sony",
     );
-    let pitch = "Nagare can draw with the console's own pixels - its month backdrops today - read from the system software you installed in RPCS3. Nothing is downloaded or shared.";
+    let pitch = "Give Nagare the console's own files and it draws with them: the month backdrops, the sparkles, the boot logo, Rodin and the system sounds.";
     let found = matches!(f.status, Status::Found(..));
     match &f.status {
         Status::Found(fw, from) => {
             let version = fw.version.as_deref().map_or_else(|| "System software, version unstated".to_string(), |v| format!("System software {v}"));
-            ui.label(RichText::new(version).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(version).strong());
+                // Once Sony has been asked: whether this is what it offers now.
+                match f.latest() {
+                    Some(latest) if fw.version.as_deref() == Some(latest.as_str()) => ui.label(RichText::new("Up to date").weak()),
+                    Some(latest) => ui.label(RichText::new(format!("Sony offers {latest}")).weak()),
+                    None => ui.label(""),
+                };
+            });
             let copy = crate::firmware::store().map_or_else(String::new, |p| show(&p));
             // Where it came from, when the config knows; where Nagare keeps it, always.
             let text = match from {
+                Some(p) if is_download(p) => format!("Downloaded from Sony, kept in {copy}"),
+                Some(p) if is_update_file(p) => format!("Taken from {}, kept in {copy}", show(p)),
                 Some(p) => format!("Copied from {}, kept in {copy}", show(p)),
                 None => format!("Kept in {copy}"),
             };
@@ -1424,16 +1462,20 @@ fn firmware_status(ui: &mut egui::Ui, f: &crate::firmware::Firmware, actions: &m
         Status::Working => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading your firmware...");
+                ui.label(f.progress().unwrap_or_else(|| "Reading your firmware...".into()));
             });
         }
         Status::Missing => {
-            ui.label(RichText::new("No firmware found.").strong());
+            ui.label(RichText::new("No firmware yet.").strong());
             ui.label(RichText::new(pitch).weak());
         }
         Status::Off => {
             ui.label(RichText::new("Not reading any firmware.").strong());
             ui.label(RichText::new(pitch).weak());
+        }
+        Status::Broken(p, e) if is_download(p) => {
+            ui.label(RichText::new("The download didn't work.").strong());
+            ui.label(RichText::new(capitalised(e)).weak().small());
         }
         Status::Broken(p, e) => {
             ui.label(RichText::new("No firmware Nagare can read there.").strong());
@@ -1443,63 +1485,39 @@ fn firmware_status(ui: &mut egui::Ui, f: &crate::firmware::Firmware, actions: &m
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!f.working() && !f.picking(), |ui| {
-            let choose = if found { "Change..." } else { "Choose folder..." };
-            if ui.button(choose).on_hover_text("Your RPCS3 folder, or its dev_flash").clicked() {
-                actions.firmware_choose = true;
+            let (label, hint) = if found {
+                ("Update from Sony", "Asks Sony's update server for the current PS3 system software, and downloads it if yours is another version: about 206 MB, held in memory and never written to disk. Nagare checks it is the very file Sony published, and keeps only the dozen files it uses")
+            } else {
+                ("Download from Sony", "Fetches the current PS3 system software update, free from Sony's update server: about 206 MB, held in memory and never written to disk. Nagare checks it is the very file Sony published, and keeps only the dozen files it uses")
+            };
+            if ui.button(label).on_hover_text(hint).clicked() {
+                actions.firmware_download = true;
             }
-            if ui.button("Look again").on_hover_text("Looks where RPCS3 usually lives, and copies what Nagare uses afresh").clicked() {
-                actions.firmware_find = true;
-            }
+            ui.menu_button("Other Sources", |ui| {
+                if ui.button("Update File...").on_hover_text("A PS3UPDAT.PUP you already have, of any version").clicked() {
+                    actions.firmware_update_file = true;
+                    ui.close();
+                }
+                if ui.button("RPCS3 Folder...").on_hover_text("Your RPCS3 folder, or its dev_flash").clicked() {
+                    actions.firmware_choose = true;
+                    ui.close();
+                }
+                if ui.button("Look for RPCS3 Again").on_hover_text("Looks where RPCS3 usually lives, and copies what Nagare uses afresh").clicked() {
+                    actions.firmware_find = true;
+                    ui.close();
+                }
+            });
             if found && ui.button("Forget").on_hover_text("Deletes Nagare's copy; the scene goes back to Nagare's own fits").clicked() {
                 actions.firmware_forget = true;
             }
         });
     });
-    if !found && !f.working() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.label(RichText::new("None yet? Sony still offers the ").weak().small());
-            let sony = "https://www.playstation.com/en-us/support/hardware/ps3/system-software/";
-            link(ui, RichText::new("system software update").small(), sony, asked);
-            ui.label(RichText::new(" free, and ").weak().small());
-            link(ui, RichText::new("RPCS3").small(), "https://rpcs3.net/quickstart", asked);
-            ui.label(RichText::new(" installs it: File > Install Firmware.").weak().small());
-        });
-    }
 }
 
-/// Software Update's controls, right to left from the row's right end: the channel picked, if changed, and how wide
-/// they came out.
-fn software_update(ui: &mut egui::Ui, update_auto: &mut bool, channel: u8, actions: &mut Actions) -> (Option<u8>, f32) {
-    let out = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let start = ui.cursor().right();
-        if ui
-            .button("Reinstall")
-            .on_hover_text("Download the channel's version (the stable one, or the latest release) from GitHub and install it now, even if this copy already is that version (or newer): a repair, or a way back to it.\nIt is checked as any update is: only the release key's signed files install. Only a copy the installer installed can do it.")
-            .clicked()
-        {
-            actions.reinstall_update = true;
-        }
-        if ui.button("Check now").on_hover_text("Check GitHub for a newer version now, and install it if there is one").clicked() {
-            actions.check_update = true;
-        }
-        ui.checkbox(update_auto, "Auto-check").on_hover_text(
-            "Check GitHub for a newer version every day or two (the first check a while after Nagare starts), and install it by itself.\nNothing about you or your PC is sent: only the request.",
-        );
-        // The channel, updateChannel: the stable tag, or the newest release published.
-        let mut picked = channel;
-        egui::ComboBox::from_id_salt("update-channel")
-            .selected_text(if channel == 0 { "Stable" } else { "Latest release" })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut picked, 0, "Stable");
-                ui.selectable_value(&mut picked, 1, "Latest release");
-            })
-            .response
-            .on_hover_text("Which version to update to. Stable: the one the repository's update/stable.txt names. Latest release: the newest release published on GitHub, as soon as it is out. Either way only the release key's signed files install.");
-        ui.label("Software Update:");
-        ((picked != channel).then_some(picked), start - ui.min_rect().left())
-    });
-    out.inner
+/// `text` with its first letter a capital: an error, as a sentence.
+fn capitalised(text: &str) -> String {
+    let mut c = text.chars();
+    c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
 }
 
 fn console_heading(ui: &mut egui::Ui) {
@@ -1545,7 +1563,18 @@ const MONTH_NAMES: [&str; 12] =
 /// The panel's top: the graphics API, the clock the scene reads, with its override, the perf overlay's levels, the AE
 /// toggle, the launch arguments and the config's place.
 #[allow(clippy::too_many_arguments)]
-fn header_controls(ui: &mut egui::Ui, h: &mut Header, ae_on: bool, hide_gpu: bool, knob: Option<&AeKnob>, highlight: Option<(std::time::Instant, u8)>, locked: (bool, bool), live: Option<&Live>) -> HeaderActions {
+fn header_controls(
+    ui: &mut egui::Ui,
+    h: &mut Header,
+    ae_on: bool,
+    hide_gpu: bool,
+    knob: Option<&AeKnob>,
+    highlight: Option<(std::time::Instant, u8)>,
+    locked: (bool, bool),
+    live: Option<&Live>,
+    actions: &mut Actions,
+    asked: &mut Option<String>,
+) -> HeaderActions {
     let mut pressed = HeaderActions::default();
     egui::Grid::new("header").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
         ui.label("Graphics");
@@ -1759,6 +1788,78 @@ fn header_controls(ui: &mut egui::Ui, h: &mut Header, ae_on: bool, hide_gpu: boo
             });
             ui.end_row();
         }
+        // Software Update: where this copy stands, and how it updates.
+        ui.label("Software Update").on_hover_text("Nagare's own updates, from its releases on GitHub. Only files signed with the release key install");
+        ui.vertical(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(h.update_status);
+                if h.update_link {
+                    link(ui, "the releases' page", crate::update::RELEASES_PAGE, asked);
+                }
+            });
+            if h.update_ready.is_some() || h.update_link {
+                for note in &h.update_notes {
+                    ui.label(RichText::new(format!("•  {note}")).weak());
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Check Now").on_hover_text("Asks GitHub for a newer version now, and installs it if there is one").clicked() {
+                    actions.check_update = true;
+                }
+                let mut picked = h.update_channel;
+                egui::ComboBox::from_id_salt("update-channel")
+                    .selected_text(if picked == 0 { "Stable releases" } else { "Every release" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picked, 0, "Stable releases");
+                        ui.selectable_value(&mut picked, 1, "Every release");
+                    })
+                    .response
+                    .on_hover_text("Stable releases: the version the repository's update/stable.txt names. Every release: the newest one published on GitHub, as soon as it's out");
+                if picked != h.update_channel {
+                    pressed.update_channel = Some(picked);
+                }
+                ui.checkbox(h.update_auto, "Keep up to date").on_hover_text(
+                    "Asks GitHub for a newer version every day or two (the first time a while after Nagare starts), and installs it by itself. Nothing about you or your PC is sent: only the request",
+                );
+                ui.menu_button("More", |ui| {
+                    if ui
+                        .button("Reinstall")
+                        .on_hover_text("Downloads the channel's version from GitHub and installs it now, even if this copy is that version or newer: a repair, or a way back. Only a copy the installer installed can do it")
+                        .clicked()
+                    {
+                        actions.reinstall_update = true;
+                        ui.close();
+                    }
+                });
+            });
+        });
+        ui.end_row();
+        // Network: directly, or through a SOCKS5 proxy, for what goes online.
+        ui.label("Network").on_hover_text("How Nagare reaches GitHub, for its updates, and Sony, for the firmware: directly, or through a SOCKS5 proxy. Nothing else of Nagare's goes online");
+        ui.vertical(|ui| {
+            let n = &mut *h.network;
+            let field = ui
+                .add(egui::TextEdit::singleline(&mut n.proxy).hint_text("No proxy · e.g. socks5h://127.0.0.1:9050").desired_width(300.0))
+                .on_hover_text("A SOCKS5 proxy. socks5h://host:port has the proxy look names up too (Tor's is socks5h://127.0.0.1:9050); socks5:// looks them up here. A user and password go before the host: socks5h://user:password@host:port.\nKept in network.json beside the config, never in config.json, and never in the log");
+            if field.lost_focus() {
+                actions.network_commit = true;
+            }
+            if !n.proxy.trim().is_empty() {
+                if let Err(e) = crate::net::check(&n.proxy) {
+                    ui.label(RichText::new(e).color(ui.visuals().warn_fg_color).small());
+                }
+                ui.horizontal(|ui| {
+                    let hint = "Goes through the proxy, and only through it: if the proxy can't be reached, it fails rather than go without it";
+                    actions.network_commit |= ui.checkbox(&mut n.updates, "Software Update").on_hover_text(hint).changed();
+                    actions.network_commit |= ui.checkbox(&mut n.firmware, "Firmware downloads").on_hover_text(hint).changed();
+                    actions.network_commit |= ui
+                        .checkbox(&mut n.isolate, "A login of its own for each")
+                        .on_hover_text("Each goes as a user and password made up for this run of Nagare, so Tor gives each a circuit of its own. An address with a login of its own keeps that one")
+                        .changed();
+                });
+            }
+        });
+        ui.end_row();
     });
     pressed
 }
@@ -2096,53 +2197,94 @@ fn sliders<P: Params>(
 }
 
 /// A play button, `text` after its symbol: the XMB's own play symbol from the firmware (audioplayer_plugin.rco's
-/// `tex_cp_play`), or ▶ without one.
+/// `tex_cp_play`), or a drawn ▶ without one. Alone, the symbol takes most of the button's height; beside text, a
+/// little more than the text's.
 fn play_button(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let height = ui.text_style_height(&egui::TextStyle::Button) * if text.is_empty() { 0.9 } else { 0.62 };
+    let ppp = ui.ctx().pixels_per_point();
     let icon = crate::ui_sound::firmware().and_then(|assets| {
         let image = assets.play_icon.as_ref()?;
-        // Uploaded once for each firmware read.
-        let id = egui::Id::unique(format!("play symbol {}", std::sync::Arc::as_ptr(&assets) as usize));
+        let bounds = lit_bounds(image)?;
+        let aspect = (bounds.2 - bounds.0) as f32 / (bounds.3 - bounds.1) as f32;
+        // Made at the very pixels it is drawn at, so the GPU never shrinks it: 70 texels to a dozen alias.
+        let (w, h) = (((height * aspect * ppp).round() as usize).max(1), ((height * ppp).round() as usize).max(1));
+        let id = egui::Id::unique(format!("play symbol {:p} {w}x{h}", std::sync::Arc::as_ptr(&assets)));
         let ctx = ui.ctx().clone();
         let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-            // The triangle alone, in a square: the texture holds it small, in a wide clear margin.
-            let (w, h) = (image.width, image.height);
-            let lit = |x: usize, y: usize| image.rgba[(y * w + x) * 4 + 3] > 8;
-            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-            for y in 0..h {
-                for x in (0..w).filter(|&x| lit(x, y)) {
-                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-                }
-            }
-            let side = (x1.saturating_sub(x0)).max(y1.saturating_sub(y0)).max(1);
-            let (ox, oy) = (x0 as isize - ((side - (x1 - x0).min(side)) / 2) as isize, y0 as isize - ((side - (y1 - y0).min(side)) / 2) as isize);
-            let mut square = vec![0u8; side * side * 4];
-            for y in 0..side {
-                for x in 0..side {
-                    let (sx, sy) = (ox + x as isize, oy + y as isize);
-                    if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
-                        let from = (sy as usize * w + sx as usize) * 4;
-                        square[(y * side + x) * 4..][..4].copy_from_slice(&image.rgba[from..from + 4]);
-                    }
-                }
-            }
-            let pixels = egui::ColorImage::from_rgba_unmultiplied([side, side], &square);
-            let t = ctx.load_texture("play symbol", pixels, egui::TextureOptions::LINEAR);
+            let t = ctx.load_texture("play symbol", resample(image, bounds, w, h), egui::TextureOptions::LINEAR);
             ctx.data_mut(|d| d.insert_temp(id, t.clone()));
             t
         });
-        Some(texture)
+        Some((texture, egui::vec2(w as f32, h as f32) / ppp))
     });
-    let button = match icon {
-        Some(texture) => {
-            // The symbol at the text's height, lit as the text is.
-            let side = ui.text_style_height(&egui::TextStyle::Button) * 0.8;
-            let symbol = egui::Image::new(egui::load::SizedTexture::new(texture.id(), egui::vec2(side, side))).tint(ui.visuals().text_color());
-            if text.is_empty() { egui::Button::image(symbol) } else { egui::Button::image_and_text(symbol, text) }
+    match icon {
+        Some((texture, size)) => {
+            // Lit as the text is.
+            let symbol = egui::Image::new(egui::load::SizedTexture::new(texture.id(), size)).tint(ui.visuals().text_color());
+            let button = if text.is_empty() { egui::Button::image(symbol) } else { egui::Button::image_and_text(symbol, text) };
+            ui.add_enabled(enabled, button)
         }
-        None if text.is_empty() => egui::Button::new("▶"),
-        None => egui::Button::new(format!("▶ {text}")),
+        None if text.is_empty() => {
+            // ▶, drawn rather than set in type, so that it takes the size the firmware's would.
+            let size = egui::vec2(height * 0.87, height);
+            let response = ui.add_enabled(enabled, egui::Button::new("").min_size(size + 2.0 * ui.spacing().button_padding));
+            let mut color = ui.style().interact(&response).text_color();
+            if !enabled {
+                color = color.gamma_multiply(0.5);
+            }
+            let r = egui::Rect::from_center_size(response.rect.center(), size);
+            let points = vec![r.left_top(), egui::pos2(r.right(), r.center().y), r.left_bottom()];
+            ui.painter().add(egui::Shape::convex_polygon(points, color, egui::Stroke::NONE));
+            response
+        }
+        None => ui.add_enabled(enabled, egui::Button::new(format!("▶ {text}"))),
+    }
+}
+
+/// The box around what of `image` shows: its pixels more than faintly opaque, as (x0, y0, x1, y1), the ends past.
+fn lit_bounds(image: &nagare_scene::firmware::Image) -> Option<(usize, usize, usize, usize)> {
+    let (w, h) = (image.width, image.height);
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in (0..w).filter(|&x| image.rgba[(y * w + x) * 4 + 3] > 8) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+    }
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// `bounds` of `image` taken to `w` × `h` by area: each pixel the mean of the source it covers, weighted by how much of
+/// each source pixel it covers, its colour weighted by its alpha (premultiplied) so the clear margin brings in no grey.
+fn resample(image: &nagare_scene::firmware::Image, bounds: (usize, usize, usize, usize), w: usize, h: usize) -> egui::ColorImage {
+    let (x0, y0, x1, y1) = bounds;
+    let (sx, sy) = ((x1 - x0) as f64 / w as f64, (y1 - y0) as f64 / h as f64);
+    // The source pixels a span covers, with how much of each.
+    let spans = |start: f64, step: f64| -> Vec<(usize, f64)> {
+        let end = start + step;
+        (start.floor() as usize..end.ceil() as usize).map(|i| (i, (end.min(i as f64 + 1.0) - start.max(i as f64)).max(0.0))).collect()
     };
-    ui.add_enabled(enabled, button)
+    let mut pixels = Vec::with_capacity(w * h);
+    for oy in 0..h {
+        let rows = spans(y0 as f64 + oy as f64 * sy, sy);
+        for ox in 0..w {
+            let cols = spans(x0 as f64 + ox as f64 * sx, sx);
+            let (mut sum, mut weight) = ([0.0f64; 4], 0.0);
+            for &(y, wy) in &rows {
+                for &(x, wx) in &cols {
+                    let p = &image.rgba[(y.min(image.height - 1) * image.width + x.min(image.width - 1)) * 4..][..4];
+                    let (a, k) = (p[3] as f64 / 255.0, wx * wy);
+                    for c in 0..3 {
+                        sum[c] += p[c] as f64 * a * k;
+                    }
+                    sum[3] += p[3] as f64 * k;
+                    weight += k;
+                }
+            }
+            let v = |c: usize| (sum[c] / weight.max(1e-9)).round().clamp(0.0, 255.0) as u8;
+            pixels.push(egui::Color32::from_rgba_premultiplied(v(0), v(1), v(2), v(3)));
+        }
+    }
+    egui::ColorImage::new([w, h], pixels)
 }
 
 /// A pulsing frame around a control for a few seconds: what a tab just switched on (tab_overlays).

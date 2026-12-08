@@ -372,6 +372,18 @@ impl Layer {
         }
     }
 
+    /// Starts again as at the app's start (`SceneThemes::restart`): the parameters stand where they stood then, as the
+    /// first apply read them (`base`), so the XMB's start played again fades them from there rather than from where
+    /// the last one left them. What was last written into each setting stays: a value set by hand since, or locked,
+    /// fares as it would have.
+    fn restart(&mut self) {
+        if let Some(base) = &self.base {
+            self.aim = base.clone();
+        }
+        self.fade_from.clear();
+        self.step_from.clear();
+    }
+
     /// A setting's value in one of the layer's sets; 'base', and any set that leaves the setting out, give the default.
     fn value_of(&self, name: &str, set: &str) -> f64 {
         let values = self.sequence_sets.get(set).or_else(|| self.themes.get(set));
@@ -564,6 +576,21 @@ impl SceneThemes {
         }
     }
 
+    /// The scene started over, as at the app's start: the XMB's start played again after the epilepsy warning, the
+    /// intro or the benchmark, on a clock started again from 0. Every clock and state machine goes back to where `new`
+    /// puts it - the sequence playing, the music, the fades, the backdrop's moments and ticks, Season Pass's hold - and
+    /// each layer's parameters to where they stood at the app's start (`Layer::restart`), while each layer's account
+    /// of what it last wrote stays, so that a value set by hand, or locked, fares as it would have.
+    pub fn restart(&mut self) {
+        let mut fresh = SceneThemes::new();
+        std::mem::swap(&mut fresh.layers, &mut self.layers);
+        for l in &mut fresh.layers {
+            l.restart();
+        }
+        fresh.music_clock = self.music_clock;
+        *self = fresh;
+    }
+
     /// The settings a theme or a sequence can write on each layer, which the panel lets a value set by hand be
     /// locked on.
     pub fn lockable(&self, layer: usize) -> &[&'static str] {
@@ -656,6 +683,12 @@ impl SceneThemes {
         }
         self.last_tick = Some(tick);
         self.handed.clone().unwrap()
+    }
+
+    /// When the XMB's start now playing began, on the scene's clock: the boot logo plays from it (`raf.rs`), as the
+    /// console starts coldboot.raf with the background's first frames.
+    pub fn boot_started(&self) -> Option<f64> {
+        self.playing.as_ref().filter(|p| p.name == "coldboot").map(|p| p.start)
     }
 
     /// Whether something holds the scene's clock, so that its ticks do nothing (0x11c58).

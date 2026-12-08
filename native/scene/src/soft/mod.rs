@@ -18,6 +18,7 @@ mod backdrop;
 mod ball;
 mod fastmath;
 mod grain;
+mod logo;
 mod maru;
 mod particles;
 mod post;
@@ -306,19 +307,18 @@ impl Soft {
         self.ae.reading()
     }
 
-    /// Starts AE again from nothing on the next frame.
-    pub fn reset_ae(&mut self) {
-        self.ae.fresh = true;
-    }
-
     /// Shows the backdrop's first moment at once: this renderer takes over from another.
     pub fn settle_backdrop(&mut self) {
         self.backdrop.settled = true;
     }
 
-    /// Eases the backdrop's next moment in from black: the XMB's start played again.
-    pub fn blacken_backdrop(&mut self) {
-        self.backdrop.black = true;
+    /// The scene started over for the XMB's start played again: the backdrop, auto exposure, the noise and the grain
+    /// start again as at the app's start.
+    pub fn restart(&mut self) {
+        self.backdrop.restart();
+        self.ae.fresh = true;
+        self.noise_count = 0;
+        self.frame = 0;
     }
 
     /// The canvas as drawn: `w` x `h` RGBA, 8 bits a channel, rows bottom first.
@@ -453,7 +453,7 @@ impl Soft {
             if let Some(g) = &under.over {
                 wave::draw_over(&self.wave, wave, view.as_ref(), g, &under.clouds, &ex, w, h, &mut self.b.screen);
             }
-            if let Some(f) = &under.flakes {
+            for f in under.flakes.iter().flatten() {
                 let look = sun::FlakeLook::new(f, under.sun, h as f32);
                 wave::draw_flakes(&self.wave, wave, view.as_ref(), &look, &under.clouds, &ex, w, h, &mut self.b.screen);
             }
@@ -544,6 +544,11 @@ impl Soft {
     /// The 4th Wall tab's wireframe over the canvas, when it is on (wire.rs).
     pub fn draw_wireframe(&mut self, wave: &crate::wave::Wave, native: &NativeSettings) {
         self.wire.draw(wave, native, self.b.w, self.b.h, &mut self.b.canvas);
+    }
+
+    /// The boot logo's `frame` of `raf` over the canvas (logo.rs).
+    pub fn draw_boot_logo(&mut self, raf: &crate::raf::Raf, frame: &crate::raf::Frame) {
+        logo::draw(raf, frame, self.b.w, self.b.h, &mut self.b.canvas);
     }
 }
 

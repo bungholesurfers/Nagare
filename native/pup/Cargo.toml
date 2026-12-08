@@ -1,0 +1,16 @@
+[package]
+name = "nagare-pup"
+version = "0.3.0"
+edition = "2021"
+description = "Reads a PS3 system software update file (PS3UPDAT.PUP) and takes the files Nagare uses out of it: the update's own container, its tar, and the signed and encrypted packages inside, written from the formats' public documentation"
+license = "MIT"
+# Not published: Nagare is shipped as its exes. It also keeps the crate out of its own third-party notices (notices/).
+publish = false
+
+[dependencies]
+aes = "0.9"
+cbc = "0.2"
+ctr = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
+miniz_oxide = "0.8"

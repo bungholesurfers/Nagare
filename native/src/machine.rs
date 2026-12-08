@@ -20,6 +20,9 @@ pub struct Machine {
     pub drivers: String,
     pub fps: Option<f64>,
     pub renderer: String,
+    /// Whether it was measured on the CPU, by the software renderer: it says nothing of the GPU, so that the next time
+    /// the scene draws on one, the benchmark runs again.
+    pub software: bool,
 }
 
 impl Machine {
@@ -43,6 +46,7 @@ pub fn load() -> Machine {
         drivers: v["drivers"].as_str().unwrap_or_default().to_string(),
         fps: v["benchmarkFps"].as_f64().filter(|f| f.is_finite() && *f > 0.0),
         renderer: v["benchmarkRenderer"].as_str().unwrap_or_default().to_string(),
+        software: v["benchmarkOnCpu"].as_bool().unwrap_or(false),
     }
 }
 
@@ -52,7 +56,7 @@ pub fn save(m: &Machine) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let v = json!({ "drivers": m.drivers, "benchmarkFps": m.fps, "benchmarkRenderer": m.renderer, "cap": m.cap() });
+    let v = json!({ "drivers": m.drivers, "benchmarkFps": m.fps, "benchmarkRenderer": m.renderer, "benchmarkOnCpu": m.software, "cap": m.cap() });
     std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| e.to_string())
 }
 

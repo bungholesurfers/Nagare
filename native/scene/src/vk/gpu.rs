@@ -7,11 +7,26 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wgpu::util::DeviceExt;
 
 use crate::vk::glsl::{self, Field, Ty};
 use crate::vk::programs::Source;
+
+/// Whether programs are made with wgpu's runtime checks (shaderChecks, or NAGARE_SHADER_CHECKS): set before a renderer
+/// is made, and read as each program is - a change takes the renderer being made again.
+static SHADER_CHECKS: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether the next programs are made with wgpu's runtime checks.
+pub fn set_shader_checks(on: bool) {
+    SHADER_CHECKS.store(on, Ordering::Relaxed);
+}
+
+/// Whether programs are made with them: the setting's word, or NAGARE_SHADER_CHECKS's.
+pub fn shader_checks() -> bool {
+    SHADER_CHECKS.load(Ordering::Relaxed) || std::env::var_os("NAGARE_SHADER_CHECKS").is_some()
+}
 
 /// How a texture is read: filtered or the nearest texel, and clamped to its edge or repeated, along each axis.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -370,10 +385,18 @@ impl Gpu {
     pub fn program(&self, source: Source, vertex: Vertex) -> Program {
         let c = glsl::convert(&source.vs, &source.fs, source.attributes).unwrap_or_else(|e| panic!("{}: {e}", source.name));
         let module = |src: &str, stage| {
-            self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(source.name),
-                source: wgpu::ShaderSource::Glsl { shader: src.into(), stage, defines: &[] },
-            })
+            let desc = wgpu::ShaderModuleDescriptor { label: Some(source.name), source: wgpu::ShaderSource::Glsl { shader: src.into(), stage, defines: &[] } };
+            // Without the checks naga would write into every program: a counter on each loop, bounds on each read,
+            // guards on each division - some 8% of the frame on the GPU, which OpenGL's driver never pays.
+            // shaderChecks (or NAGARE_SHADER_CHECKS) puts them back, for trying a new program: a loop that never ends
+            // or a read past its data is then caught rather than left to the driver.
+            if shader_checks() {
+                return self.device.create_shader_module(desc);
+            }
+            // SAFETY: these are Nagare's own programs, the GL renderer's very text: every loop ends, every read is
+            // clamped to its texture or array, and no division is by zero. The driver's own robustness, where it has
+            // it, still holds.
+            unsafe { self.device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
         };
         let vs = module(&c.vs, wgpu::naga::ShaderStage::Vertex);
         let fs = module(&c.fs, wgpu::naga::ShaderStage::Fragment);

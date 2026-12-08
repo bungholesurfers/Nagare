@@ -41,6 +41,15 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// `c` (premultiplied) over the pixel, covering `a` of it.
+fn paint(px: &mut [u8; 4], c: [f32; 3], a: f32) {
+    let keep = 1.0 - a.clamp(0.0, 1.0);
+    for k in 0..3 {
+        let d = px[k] as f32 * (1.0 / 255.0);
+        px[k] = ((c[k] + d * keep).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    }
+}
+
 /// Draws `maru`'s frame over `canvas` (`w` x `h`, RGBA, rows bottom first) at the scene's `fade`; `scene` is kept for
 /// the copy of the canvas the glass reads.
 pub fn draw(maru: &Maru, fade: f32, w: usize, h: usize, canvas: &mut [[u8; 4]], scene: &mut Vec<[u8; 4]>) {
@@ -144,18 +153,16 @@ pub fn draw(maru: &Maru, fade: f32, w: usize, h: usize, canvas: &mut [[u8; 4]], 
                 }
                 let seen = seen.map(|s| s / 7.0);
                 let rims = [0.8, 0.92, 1.0];
-                std::array::from_fn(|k| {
-                    let lit = seen[k] * colour[k] * 1.4 + colour[k] * (0.5 + 0.4 * diffuse);
+                // Its own light faded with the scene; what lies behind faded already.
+                let glass: [f32; 3] = std::array::from_fn(|k| {
+                    let lit = seen[k] * colour[k] * 1.4 + colour[k] * (0.5 + 0.4 * diffuse) * fade;
                     let glass = seen[k] + (lit - seen[k]) * alpha;
-                    glass + 0.07 + 0.06 * n[1] + 1.2 * spec + 0.14 * sky + rims[k] * 0.6 * rim
-                })
+                    glass + (0.07 + 0.06 * n[1] + 1.2 * spec + 0.14 * sky + rims[k] * 0.6 * rim) * fade
+                });
+                return paint(px, glass.map(|c| c.clamp(0.0, 1.0)), 1.0);
             };
             (c.map(|c| c.clamp(0.0, 1.0) * fade), 1.0)
         };
-        let keep = 1.0 - a.clamp(0.0, 1.0);
-        for k in 0..3 {
-            let d = px[k] as f32 * (1.0 / 255.0);
-            px[k] = ((c[k] + d * keep).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
+        paint(px, c, a);
     });
 }

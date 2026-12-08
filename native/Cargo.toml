@@ -1,17 +1,20 @@
 [package]
 name = "nagare"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Native port of the PS3 XMB wave and particles recreation, with a Windows desktop-wallpaper mode"
 license = "MIT"
+# Not published: Nagare is shipped as its exes. It also keeps the crate out of its own third-party notices (notices/).
+publish = false
 default-run = "nagare"
 autobins = false
 
 # The scene renderer lives in the `nagare-scene` library (scene/), shared with other front-ends; this package is its
-# wallpaper front-end. xtask stays its own standalone crate (built via the alias in .cargo/config.toml), outside the
+# wallpaper front-end. release/ is the release tool, `nagare-release`, a crate of its own so that signing builds nothing
+# else. xtask stays its own standalone crate (built via the alias in .cargo/config.toml), outside the
 # workspace. [profile.*] below is the workspace root's, so it governs the library too.
 [workspace]
-members = ["scene"]
+members = ["scene", "pup", "release"]
 exclude = ["xtask"]
 
 [[bin]]
@@ -29,11 +32,6 @@ path = "src/bin/watchdog.rs"
 name = "nagare-customize"
 path = "src/bin/customize/main.rs"
 
-# The release workflow's helper: makes the updater's signing key, and writes and signs each release's manifest.
-[[bin]]
-name = "nagare-release"
-path = "src/bin/release.rs"
-
 # A neighbour to test the Resources tab against: a window filling the screen or maximized, the GPU's memory eaten.
 # A tool of the repository's, not shipped.
 [[bin]]
@@ -42,6 +40,7 @@ path = "src/bin/neighbour.rs"
 
 [dependencies]
 nagare-scene = { path = "scene" }
+nagare-pup = { path = "pup" }
 glow = "0.17"
 glutin = "0.32"
 glutin-winit = "0.5"
@@ -72,9 +71,10 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"
-# The updater (update.rs): HTTPS through rustls, with Mozilla's roots bundled rather than the system's; the manifest's
-# Ed25519 signature; the installer's SHA-256; random delays. Pinned to versions some weeks old.
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
+# The updater (update.rs): HTTPS through rustls, with Mozilla's roots bundled rather than the system's, and a SOCKS5
+# proxy if the Network settings say (net.rs); the manifest's Ed25519 signature; the installer's SHA-256; random delays.
+# Pinned to versions some weeks old.
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "socks-proxy"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 sha2 = "=0.11.0"
 getrandom = "=0.4.3"

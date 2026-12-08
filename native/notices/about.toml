@@ -1,0 +1,60 @@
+# cargo-about's config for Nagare's third-party notices, THIRD-PARTY-NOTICES.txt beside it, which `cargo xtask notices`
+# makes with template.hbs: the crates compiled into the exes the release ships for Windows, nagare.exe and
+# nagare-watchdog.exe. Left out: what only builds them or tests them, and Nagare's own crates (publish = false), whose
+# licence is LICENSE.txt.
+#
+# A crate offered under more than one licence is listed under the first of these it offers, so MIT, the shortest, comes
+# first. A crate under a licence missing here fails the notices, so that a new kind of licence is read before it ships.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Bitstream-Vera",
+]
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# egui's fonts (epaint_default_fonts) each come with a licence file that the crate's own expression does not name and
+# cargo-about does not find by itself: Hack's MIT and Bitstream Vera licences, emoji-icon-font's MIT (egui-icons is a
+# subset of it), Noto Emoji's OFL, Ubuntu Light's UFL. Their checksums, of the part taken (`start` to `end`), are
+# 0.37.0's: an egui whose files differ is refused by `cargo xtask notices` until they are read again here, and the
+# fonts' copyright lines in template.hbs with them.
+[epaint_default_fonts.clarify]
+license = "MIT AND Bitstream-Vera AND OFL-1.1 AND Ubuntu-font-1.0"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/Hack-Regular.txt"
+license = "MIT"
+checksum = "2459e46ac8a342de95f0a9f67e2bbe19193b92d16fe177264749945af6dcd059"
+start = "Copyright (c) 2018 Source Foundry Authors"
+end = "OR OTHER DEALINGS IN THE SOFTWARE."
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/Hack-Regular.txt"
+license = "Bitstream-Vera"
+checksum = "c3f7268ffd19b6fedc97d1cfb21b11ca81acd238bff23a7923c2ebb5eb131170"
+start = "BITSTREAM VERA LICENSE"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/emoji-icon-font-mit-license.txt"
+license = "MIT"
+checksum = "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/OFL.txt"
+license = "OFL-1.1"
+checksum = "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+
+[[epaint_default_fonts.clarify.files]]
+path = "fonts/UFL.txt"
+license = "Ubuntu-font-1.0"
+checksum = "2f0015108d68627bd788d313f529c21ff4da2c2c42a5e1f3883acc83480f9002"

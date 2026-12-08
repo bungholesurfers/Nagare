@@ -59,7 +59,7 @@ pub struct Look {
     pub max_push: f32,
     pub max_pull: f32,
     pub long_range: f32,
-    /// How far over the paper white the frame may reach: 1 in SDR.
+    /// How far over the paper white the frame may reach, in the encoded scale AE meters in (`Hdr::top`): 1 in SDR.
     pub range: f32,
     /// The paper white and the display's peak in nits, under HDR or its preview.
     pub nits: Option<(f32, f32)>,
@@ -194,7 +194,7 @@ impl Metering {
                 let r = &s.reading;
                 let zones = s.cells_w * s.cells_h;
                 let in_nits = |v: f32| match look.nits {
-                    Some((white, _)) => format!("{:.0} nits", v * white),
+                    Some((white, _)) => format!("{:.0} nits", v.max(0.0).powf(2.2) * white),
                     None => format!("{v:.3}"),
                 };
                 match r.peak {
@@ -230,7 +230,7 @@ impl Metering {
                 };
                 ui.label(mono(format!("boost {boost:+.3} of -{:.2}..+{:.2} · {phase}", look.max_pull, look.max_push), colour));
                 if let Some((white, peak)) = look.nits {
-                    ui.label(mono(format!("HDR: paper white {white:.0} nits, peak {peak:.0} nits = {:.2} x white", look.range), Color32::from_rgb(220, 190, 120)));
+                    ui.label(mono(format!("HDR: paper white {white:.0} nits, peak {peak:.0} nits = {:.2} x white", peak / white.max(1.0)), Color32::from_rgb(220, 190, 120)));
                 }
                 ui.add_space(4.0);
                 Self::histogram(ui, look, s);
@@ -318,7 +318,7 @@ impl Metering {
             mark(range, "display", Color32::from_rgb(220, 190, 120), true);
         }
         let axis = match look.nits {
-            Some((white, _)) => format!("0 .. {:.0} nits", range * white),
+            Some((white, _)) => format!("0 .. {:.0} nits", range.powf(2.2) * white),
             None => format!("0 .. {range:.0}"),
         };
         // The axis and the title inside the plot, clear of the marks' labels at the edges.

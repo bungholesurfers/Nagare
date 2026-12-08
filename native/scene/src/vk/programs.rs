@@ -33,10 +33,38 @@ uniform sampler2D uSrc;
 // picture on an SDR one.
 uniform int uOutMode;
 uniform float uOutScale;
+// The heatmap of nits (hdr.rs, uOutMode 3; uOutScale is then the paper white over the peak): the luminance in grey
+// up to the paper white, then blue, cyan, green, yellow and red, evenly by ratio, towards the peak, and magenta at it.
+vec3 heat(vec3 l) {
+  float y = dot(l, vec3(0.2126, 0.7152, 0.0722));
+  float w = uOutScale;
+  if (y <= w) return vec3(pow(y / w, 1.0 / 2.2) * 0.8);
+  float t = clamp(log(y / w) / max(log(1.0 / w), 1e-4), 0.0, 1.0);
+  if (t > 0.98) return vec3(1.0, 0.0, 1.0);
+  return t < 0.25 ? mix(vec3(0.0, 0.3, 1.0), vec3(0.0, 1.0, 1.0), t * 4.0)
+    : t < 0.5 ? mix(vec3(0.0, 1.0, 1.0), vec3(0.0, 1.0, 0.0), t * 4.0 - 1.0)
+    : t < 0.75 ? mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 1.0, 0.0), t * 4.0 - 2.0)
+    : mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), t * 4.0 - 3.0);
+}
+// The highlights' lift (hdr.rs's `lift`, `highlights`): over uHiKnee, in paper whites, the brightest channel raised to
+// the power 1 + uHiPow, eased in over the first stop above it, the others in step so the hue is kept; never past
+// uHiTop. uHiPow 0 leaves the light as it is.
+uniform float uHiKnee;
+uniform float uHiPow;
+uniform float uHiTop;
+vec3 highlights(vec3 l) {
+  float m = max(max(l.r, l.g), l.b);
+  if (uHiPow <= 0.0 || m <= uHiKnee) return l;
+  float u = log2(m / uHiKnee);
+  return l * (min(m * exp2(uHiPow * smoothstep(0.0, 1.0, u) * u), uHiTop) / m);
+}
 vec4 toScreen(vec4 c) {
-  if (uOutMode == 0) return c;
-  vec3 l = pow(max(c.rgb, 0.0), vec3(2.2)) * uOutScale;
+  if (uOutMode == 0 && uHiPow <= 0.0) return c;
+  vec3 l = highlights(pow(max(c.rgb, 0.0), vec3(2.2)));
+  if (uOutMode == 0) return vec4(pow(l, vec3(1.0 / 2.2)), c.a);
+  l *= uOutScale;
   if (uOutMode == 1) return vec4(l, c.a);
+  if (uOutMode == 3) return vec4(heat(l), c.a);
   return vec4(pow(clamp(l, 0.0, 1.0), vec3(1.0 / 2.2)), c.a);
 }
 in vec2 vUv;
@@ -154,6 +182,9 @@ void main() {
 pub fn ui_composite() -> Source {
     fullscreen("ui composite", UI_FS)
 }
+pub fn boot_logo() -> Source {
+    Source { name: "boot logo", vs: crate::bootlogo::VS.into(), fs: crate::bootlogo::FS.into(), attributes: QUAD }
+}
 pub fn maru() -> Source {
     Source { name: "maru", vs: crate::maru::MARU_VS.into(), fs: crate::maru::MARU_FS.into(), attributes: &["aPos", "aNormal", "aView", "aColor"] }
 }
@@ -187,8 +218,14 @@ pub fn sun_glare_source() -> Source {
 pub fn sun_glare_cut() -> Source {
     fullscreen("glare cut", crate::sunglint::GLARE_CUT_FS)
 }
+pub fn sun_glare_rows() -> Source {
+    fullscreen("glare rows", crate::sunglint::GLARE_ROWS_FS)
+}
 pub fn sun_glare_cells() -> Source {
     fullscreen("glare cells", crate::sunglint::GLARE_CELLS_FS)
+}
+pub fn sun_glare_coarse() -> Source {
+    fullscreen("glare coarse", crate::sunglint::GLARE_COARSE_FS)
 }
 pub fn sun_glare_streak() -> Source {
     fullscreen("glare streak", crate::sunglint::GLARE_STREAK_FS)
@@ -236,6 +273,7 @@ pub fn all() -> Vec<(&'static str, String, String, &'static [&'static str])> {
         blur_draw(),
         sharpen(),
         maru(),
+        boot_logo(),
         maru_down(),
         maru_probe(),
         disco_ball(),
@@ -246,7 +284,9 @@ pub fn all() -> Vec<(&'static str, String, String, &'static [&'static str])> {
         sun_flakes(),
         sun_glare_source(),
         sun_glare_cut(),
+        sun_glare_rows(),
         sun_glare_cells(),
+        sun_glare_coarse(),
         sun_glare_streak(),
         sun_glare_add(),
         fxaa(),

@@ -70,3 +70,42 @@ pub fn of_window(hwnd: isize) -> Option<Display> {
 pub fn of_window(_hwnd: isize) -> Option<Display> {
     None
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// Run by hand: every output DXGI knows, as `of_window` would describe it, with its place on the desktop.
+    #[test]
+    #[ignore]
+    fn list_outputs() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let mut a = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(a) {
+                a += 1;
+                let mut o = 0;
+                while let Ok(output) = adapter.EnumOutputs(o) {
+                    o += 1;
+                    let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) else { continue };
+                    let end = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+                    let r = desc.DesktopCoordinates;
+                    println!(
+                        "{} at ({}, {}) {}x{}: {}, {} bits, peak {} nits, full screen {}, black {}",
+                        String::from_utf16_lossy(&desc.DeviceName[..end]),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 { "HDR" } else { "SDR" },
+                        desc.BitsPerColor,
+                        desc.MaxLuminance,
+                        desc.MaxFullFrameLuminance,
+                        desc.MinLuminance
+                    );
+                }
+            }
+        }
+    }
+}

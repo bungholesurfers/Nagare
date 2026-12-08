@@ -509,12 +509,13 @@ impl AutoExposure {
     /// `tonemapped`, under a native tonemapper, is _Gamma: the screen holds the exposed light, which is measured as the
     /// curve shows it.
     /// Under `hdr` (hdr.rs) the frame reaches past the paper white: the stages hold floats, the peak is quantised over
-    /// the whole range, the target sits where the HDR brightness puts it, and the pull waits for the highlights to reach
-    /// the display's peak, since in HDR they are meant to pass the white.
+    /// the whole range - the encoded scale's, `Hdr::top` - the target sits where the HDR brightness puts it, and the
+    /// pull waits for the highlights to reach the display's peak, since in HDR they are meant to pass the white.
     #[allow(clippy::too_many_arguments)]
     pub fn update(&mut self, gl: &Gl, settings: &NativeSettings, screen: &Target, dt_sec: f64, tonemapped: Option<f64>, gt7: &crate::postprocess::Gt7Lut, hdr: Option<&crate::hdr::Hdr>) {
         let enabled = settings.ae_enabled != 0.0;
         let range = hdr.map_or(1.0, |h| h.range());
+        let top = hdr.map_or(1.0, |h| h.top());
         let (target, meter) = targets(settings, hdr);
         let block = zone_blocks(settings, screen.width);
         self.meter_block = block;
@@ -597,7 +598,7 @@ impl AutoExposure {
             gl.uniform_1_f32(c.u("uTarget"), target);
             gl.uniform_1_f32(c.u("uMax"), settings.ae_max_push as f32);
             gl.uniform_1_f32(c.u("uMaxPull"), settings.ae_max_pull as f32);
-            gl.uniform_1_f32(c.u("uPullAbove"), settings.ae_pull_above as f32 * range);
+            gl.uniform_1_f32(c.u("uPullAbove"), settings.ae_pull_above as f32 * top);
             gl.uniform_1_f32(c.u("uDt"), dt_sec as f32);
             gl.uniform_1_f32(c.u("uQuantile"), settings.ae_percentile.clamp(0.0, 1.0) as f32);
             gl.uniform_1_f32(c.u("uRise"), settings.ae_push_time.max(0.01) as f32);
@@ -605,7 +606,7 @@ impl AutoExposure {
             gl.uniform_1_f32(c.u("uGain"), GAIN);
             gl.uniform_1_f32(c.u("uLongTime"), (settings.ae_long_minutes * 60.0) as f32);
             gl.uniform_1_f32(c.u("uLongRange"), settings.ae_long_range as f32);
-            gl.uniform_1_f32(c.u("uRange"), range);
+            gl.uniform_1_f32(c.u("uRange"), top);
             gl.uniform_1_i32(c.u("uMeter"), meter);
             gl.uniform_1_i32(c.u("uHist"), 2);
             let (low, high) = mean_band(settings);

@@ -10,6 +10,12 @@
 ; How it looks - its style, colours, pictures and icon - is theme\theme.iss, which nagare-customize's Installer tab
 ; writes, with the pictures beside it. INSTALLER.md, beside this file, says how to build it.
 
+; Its look wants Inno Setup 6.7.0 or later (WizardBackImageFile, WizardBackColor, the bevels hidden): an older one says so
+; here rather than failing on the first of them.
+#if VER < EncodeVer(6, 7, 0)
+  #error Nagare's installer wants Inno Setup 6.7.0 or later
+#endif
+
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
@@ -53,6 +59,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Files]
 Source: "{#Bin}\nagare.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\nagare-watchdog.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\notices\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Nagare"; Filename: "{app}\nagare.exe"

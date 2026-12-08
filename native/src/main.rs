@@ -14,11 +14,13 @@
 #![allow(clippy::approx_constant, clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 pub use nagare_scene::{
-    antialias, audio, auto_exposure, backdrop, blur, cpu, disco, fourth_wall, gl_util, hdr, input, intro, lantern, maru, metering, months, particles,
+    antialias, audio, auto_exposure, backdrop, blur, bootlogo, cpu, disco, fourth_wall, gl_util, hdr, input, intro, lantern, maru, metering, months, particles,
     particles_sim, perf, postprocess, scene, settings, sharpen, sim, spline, state, steamboat, sunglint, vk, warning, wave, wavelight,
     write_png,
 };
 mod autostart;
+mod blank;
+mod boot_image;
 mod boot_sound;
 mod config;
 mod display;
@@ -28,6 +30,7 @@ mod media;
 mod logo;
 mod machine;
 mod neighbour;
+mod net;
 mod panel;
 #[cfg(windows)]
 mod presence;
@@ -85,7 +88,7 @@ const PRODUCT: &str = "Nagare";
 const USAGE: &str = "Nagare - a recreation of the PS3 XMB's background wave and particles
 
 nagare [--wallpaper | --window] [--no-ui | --ui] [--fps N] [--perf-overlay N] [--ae] [--settings] [--tab NAME]
-       [--renderer vulkan | opengl | software] [--first-start]
+       [--renderer vulkan | d3d12 | opengl | software] [--first-start]
        [--no-save] [--config FILE]
        [--test] [--test-date T] [--test-dt S] [--size WxH] [--set KEY=VALUE]...
        [--shot SEC=FILE.png]... [--exit-after SEC] [--report FILE.json] [--warmup SEC]
@@ -97,7 +100,7 @@ nagare [--wallpaper | --window] [--no-ui | --ui] [--fps N] [--perf-overlay N] [-
   --perf-overlay N   show the perf overlay: 1 the frame time and rate, 2 each stage's cost, 3 with a graph
   --metering-overlay show the metering overlay: auto exposure's zones, histogram, readout and history
   --pretend-monitor  open the pretended monitor's window at start: the scene as another monitor shows it
-  --renderer API     draw with Vulkan (the default; on macOS, Metal), OpenGL or software this run, over the Resources tab's
+  --renderer API     draw with Vulkan (the default; on macOS, Metal), Direct3D 12 (Windows), OpenGL or software this run, over the Resources tab's
   --ae               start with auto exposure on (and keep it on: it is saved like the panel's AE button)
   --settings         start with the settings open (their own window, behind the icons)
   --tab NAME         start the settings on a tab: Scene, Input, Backdrop, Wave, Post, Particles, Panel, Resources,
@@ -122,15 +125,16 @@ Testing and profiling:
   --test-dt S        the seconds each frame moves the clock on (default 1/60)
   --size WxH         the window's size in pixels
   --set KEY=VALUE    sets any numeric setting, by its panel name (glareMode=0, tonemap=2, exposure=1.2)
-  --set-at SEC:KEY=VALUE  sets one when the scene's clock reaches SEC seconds, as the panel would (renderer=1
+  --set-at SEC:KEY=VALUE  sets one when the run reaches SEC seconds, as the panel would (renderer=1
                      switches to Vulkan mid-run; sequence=N starts a boot sequence, N its place in the Sequence
                      dropdown, 1 the XMB's start); may be given again
-  --shot SEC=FILE    saves the frame drawn when the scene's clock reaches SEC seconds as a PNG (the scene, and the
+  --shot SEC=FILE    saves the frame drawn when the run reaches SEC seconds as a PNG (the scene, and the
                      panel if it shows, without the overlay); may be given again for more shots
   --dump-wave SEC=FILE
                      saves the wave mesh (raw f32: the CPU program's, or the GPU's when gpuWave built it) when the
-                     clock reaches SEC; compared CPU-vs-GPU by `cargo xtask wavediff`
-  --exit-after SEC   exits once the scene's clock reaches SEC seconds
+                     run reaches SEC; compared CPU-vs-GPU by `cargo xtask wavediff`
+  --exit-after SEC   exits once the run reaches SEC seconds (the scene's own clock starts again with the XMB's
+                     start played again, after the warning or the intro)
   --report FILE      on exit, writes each stage's CPU time and each pass's GPU time (mean, median, 95th and 99th
                      percentile, worst), and each pass's GPU work a frame as the pipeline statistics count it, as
                      JSON, and prints a summary
@@ -156,8 +160,10 @@ struct Options {
     args: String,
     test: Option<Test>,
     size: Option<(u32, u32)>,
+    /// `--at X,Y`: where the window opens, its top-left corner in the desktop's pixels - on another monitor, for one.
+    at: Option<(i32, i32)>,
     sets: Vec<(String, f64)>,
-    /// The settings to set as the scene's clock reaches a time, soonest first.
+    /// The settings to set as the run reaches a time, soonest first.
     sets_at: Vec<(f64, String, f64)>,
     /// The scene times to save a frame at, with where, soonest first.
     shots: Vec<(f64, std::path::PathBuf)>,
@@ -232,9 +238,11 @@ enum CardHit {
     /// Software Update's question: OK (or ×), and No.
     Yes,
     No,
-    /// The update card: Install now, Later (or ×), and What's new (or, for a copy that cannot install, the release page).
+    /// The update card: Install now, Later (or ×), Skip this version, and What's new (or, for a copy that cannot
+    /// install, the release page).
     Install,
     Later,
+    Skip,
     Notes,
 }
 
@@ -324,6 +332,9 @@ fn card(
 const CONSENT_AFTER: f64 = 8.0;
 const CONSENT_TEXT: &str = "Nagare checks GitHub for a newer version every day or two and downloads it, then asks you before installing it. Nothing about you or your PC is sent, only the request itself. You can turn this off at any time in the settings, under Software Update.";
 const UPDATE_FIRST: (f64, f64) = (60.0, 3600.0);
+/// How long the update card's Later puts it away for, in seconds: a few days, so that a PC started every day is not
+/// asked every day.
+const UPDATE_LATER: f64 = 3.0 * 24.0 * 3600.0;
 const UPDATE_EVERY: (f64, f64) = (24.0 * 3600.0, 48.0 * 3600.0);
 const UPDATE_RETRY: (f64, f64) = (2.0 * 3600.0, 6.0 * 3600.0);
 
@@ -366,7 +377,7 @@ fn retry_every() -> f64 {
 fn describe_benchmark(fps: f64, cap: f64, short: bool, old: Option<f64>, auto: bool, recovered: Option<&str>, software: Option<&str>) -> String {
     if !short {
         let more = software.map(|s| format!("\n{s}")).unwrap_or_default();
-        return format!("Reached {fps:.0} FPS, uncapped.\nNagare will draw at up to {cap:.0} FPS.{more}\n\nYou can change this later in Settings.");
+        return format!("Reached {fps:.0} FPS, uncapped.\nNagare will draw at up to {cap:.0} FPS.{more}\n\nYou can change the cap any time in Settings, under Frame rate.");
     }
     let mut lines = vec![format!("Reached {fps:.0} FPS, uncapped.")];
     lines.extend(recovered.map(str::to_string));
@@ -572,6 +583,9 @@ impl Gear {
     }
 }
 
+/// What the boot logo's scene is made of: the firmware's scene (its place), the image's write time, the alignment.
+type BootLogoKey = (usize, Option<std::time::SystemTime>, nagare_scene::raf::Align);
+
 /// Where a button went down: in the window's pixels, and on the screen when it was read off the desktop.
 type Press = (f64, f64, Option<(i32, i32)>);
 
@@ -660,14 +674,22 @@ enum Api {
     Vulkan,
     /// Nagare's own renderer, on the CPU, with no graphics device (softgfx.rs).
     Software,
+    /// The Vulkan renderer through Direct3D 12 (Windows): DXGI's swapchain, which takes HDR on any display Windows runs
+    /// in HDR, where a Vulkan driver may offer it only on the displays it drives.
+    D3d12,
 }
 
 impl Api {
+    /// The renderers in the order they are tried: the one asked for first, then these.
+    const ORDER: [Api; 4] = [Api::Vulkan, Api::D3d12, Api::OpenGl, Api::Software];
+
     /// The Resources tab's renderer setting.
     fn from_setting(value: f64) -> Api {
         match value.round() as i32 {
             1 => Api::Vulkan,
             2 => Api::Software,
+            3 if cfg!(windows) => Api::D3d12,
+            3 => Api::Vulkan,
             _ => Api::OpenGl,
         }
     }
@@ -677,6 +699,7 @@ impl Api {
             Api::OpenGl => 0.0,
             Api::Vulkan => 1.0,
             Api::Software => 2.0,
+            Api::D3d12 => 3.0,
         }
     }
 
@@ -685,7 +708,38 @@ impl Api {
             Api::OpenGl => "OpenGL",
             Api::Vulkan => "Vulkan",
             Api::Software => "software rendering",
+            Api::D3d12 => "Direct3D 12",
         }
+    }
+
+    /// NAGARE_FAIL's name for it.
+    fn id(self) -> &'static str {
+        match self {
+            Api::OpenGl => "opengl",
+            Api::Vulkan => "vulkan",
+            Api::Software => "software",
+            Api::D3d12 => "d3d12",
+        }
+    }
+
+    /// Whether this platform has it: Direct3D 12 is Windows'.
+    fn available(self) -> bool {
+        self != Api::D3d12 || cfg!(windows)
+    }
+
+    /// wgpu's backend, for the two renderers that are wgpu's.
+    fn backend(self) -> Option<vk::Backend> {
+        match self {
+            Api::Vulkan => Some(vk::Backend::Vulkan),
+            Api::D3d12 => Some(vk::Backend::D3d12),
+            Api::OpenGl | Api::Software => None,
+        }
+    }
+
+    /// The renderer that takes over when this one stops working: the next in ORDER that this platform has.
+    fn next(self) -> Api {
+        let at = Api::ORDER.iter().position(|&a| a == self).unwrap_or(0);
+        Api::ORDER[at + 1..].iter().copied().find(|a| a.available()).unwrap_or(Api::Software)
     }
 }
 
@@ -733,6 +787,8 @@ struct GlBack {
     maru: maru::MaruGl,
     disco: disco::DiscoGl,
     sun: sunglint::SunGl,
+    /// The boot logo's program and textures, made the first time it plays.
+    logo: Option<bootlogo::BootLogo>,
 }
 
 /// What draws into the scene's window.
@@ -759,6 +815,21 @@ struct Gfx {
     renderer: String,
 }
 
+/// A scene window behind the icons that a new renderer's window is replacing: kept up, its last frame in it and its
+/// renderer idle, until the new one has drawn its first frame - otherwise the desktop's own wallpaper would show for
+/// the second or two a renderer takes to start - or RETIRE_AFTER has gone by.
+#[cfg(windows)]
+struct Retiring {
+    gfx: Gfx,
+    wallpaper: wallpaper::Wallpaper,
+    since: Instant,
+}
+
+/// The longest a retiring window waits for the new one: a new renderer that never draws (a stop, a locked session)
+/// must not leave the old scene standing still behind the icons.
+#[cfg(windows)]
+const RETIRE_AFTER: Duration = Duration::from_secs(10);
+
 /// What a stop keeps while the renderer is dropped: the window, and under OpenGL its configuration and surface.
 struct Stash {
     window: Window,
@@ -767,7 +838,10 @@ struct Stash {
 
 /// A frame's clock and what the scene hands the renderer, whichever API draws.
 struct FrameAt {
+    /// The scene's clock: seconds since its start, which the XMB's start played again starts over.
     now: f64,
+    /// The app's: seconds since the run began, which the interface goes by.
+    wall: f64,
     dt: f64,
     date: NaiveDateTime,
     fade: Option<scene::Sent>,
@@ -783,8 +857,12 @@ struct FrameAt {
 struct App {
     /// The display the scene window is on, as Windows reports it (display.rs): read as each renderer is made.
     display: Option<display::Display>,
+    /// Why HDR output, asked for, is not drawn though Windows runs the display in HDR (`finish_gfx`), for the panel.
+    hdr_unmet: Option<&'static str>,
     /// Whether HDR output was asked for when last looked at, so that a change makes the window again; None until then.
     hdr_wanted: Option<bool>,
+    /// shaderChecks as the renderer drawing was made with it.
+    shader_checks: bool,
     /// The metering overlay (metering.rs): its switch, its last snapshot of AE's stages and its history.
     metering: metering::Metering,
     options: Options,
@@ -858,6 +936,11 @@ struct App {
     /// Whether drawing is paused because no one can see the scene (the session locked, or its display off).
     #[cfg_attr(not(windows), allow(dead_code))]
     paused: bool,
+    /// Whether a frame of the scene has been put on the screen yet; until one has, while no one can see it - the
+    /// session locked as Nagare started in it - the window shows black (`darkness`) and nothing else begins.
+    seen: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    darkened: bool,
     settings_count: u64,
     settings_request: Option<Option<(i32, i32)>>,
     close_settings: bool,
@@ -881,6 +964,12 @@ struct App {
     warning_look: Option<warning::Look>,
     warning_seen: bool,
     restart_start: bool,
+    /// The simulations made ahead for the scene's next start over (`restart_scene`), while one is coming.
+    spare_sim: Option<Later<Sim>>,
+    /// The app's clock when the scene last started over: the scene's clock is the app's less this. In a test, the
+    /// frame it started over on.
+    epoch: f64,
+    epoch_frame: u64,
     /// The boot sound readied, until its cue: the XMB's start begun with nothing over it (boot_sound.rs).
     boot_sound: Option<boot_sound::Cue>,
     /// The user's own firmware (firmware.rs), which the renderers draw from while its settings ask.
@@ -905,16 +994,20 @@ struct App {
     updater: update::Updater,
     update_consent: Option<bool>,
     update_auto: bool,
+    /// The Network settings as the panel edits them; what requests follow is the last committed (net::follow).
+    network: net::Network,
     update_next: f64,
     update_scheduled: bool,
     update_tidied: bool,
     /// NAGARE_UPDATE_NOW=force: the run's first check is a forced one, as the panel's Reinstall makes.
     update_force_first: bool,
     /// The cards on the scene - Software Update's question, and the update ready to install - and where their buttons
-    /// were last laid out, in the window's pixels; and the version whose card Later put away for this run.
+    /// were last laid out, in the window's pixels; the version whose card Later put away, and until when (unix
+    /// seconds); and the version Skip this version passed over. Both kept in the config.
     card_hits: Vec<(CardHit, (f64, f64, f64, f64))>,
-    update_card_later: Option<String>,
-    /// The version the tray's notification has told of, once per version a run (Windows' tray only).
+    update_later: Option<(String, f64)>,
+    update_skip: Option<String>,
+    /// The version the tray's notification has told of: once a version, kept in the config (Windows' tray only).
     #[cfg_attr(not(windows), allow(dead_code))]
     update_notified: Option<String>,
     /// The poke shield (shield.rs) while it has a part to play, and on which window: the settings window's (true) or
@@ -924,6 +1017,9 @@ struct App {
     shield_pending: bool,
     settings_cursor: (f64, f64),
     intro_seen: bool,
+    /// The first start: nothing saved yet, or --first-start. Read on Windows alone, where the windows are minimized.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    first_ever: bool,
     /// The first start's word on the tray icon, NORB_SEC after the XMB's start that follows the card: whether it is
     /// still to come, and when it is due.
     norb_due: bool,
@@ -954,9 +1050,18 @@ struct App {
     /// (softwareLite) - and those settings' names, which the panel marks.
     drawn: NativeSettings,
     held: Vec<&'static str>,
-    /// The XMB's start beginning again: the backdrop to ease its next moment in from black, and AE to start again from
-    /// nothing, as at the start.
-    blacken: bool,
+    /// The scene started over (`restart_scene`): the renderer's own state that runs on with it - the backdrop's eases,
+    /// auto exposure - to start again on its next frame, as at the app's start.
+    restart_render: bool,
+    /// The boot logo, raf.sprx playing the firmware's coldboot.raf over the XMB's start (raf.rs): the start it plays
+    /// over, on the scene's clock, and the player while it has anything left to show.
+    boot_logo: Option<(f64, Option<nagare_scene::raf::Player>)>,
+    /// The boot logo as played: the firmware's scene moved to bootLogoAlign and, with bootLogoImage Yours, the user's
+    /// image in its place (`raf::customised`); built again when the firmware, the image or the settings change.
+    boot_logo_custom: Option<(BootLogoKey, Arc<nagare_scene::raf::Raf>)>,
+    /// Scene's Boot logo: the file picker while it is open, and the line the panel shows of the image.
+    boot_image_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    boot_image_text: String,
     /// Maru-chan, the boat in the scene, and what the music's listening gives it.
     maru_chan: maru::Maru,
     maru_heard: maru::Heard,
@@ -990,6 +1095,9 @@ struct App {
     /// The window, and under OpenGL its configuration and surface, kept while the scene is stopped and its renderer
     /// dropped.
     stash: Option<Stash>,
+    /// The window behind the icons a new renderer's is replacing, until that one has drawn (`retire`).
+    #[cfg(windows)]
+    retiring: Option<Retiring>,
     /// The API drawing, or to draw; the one the Resources tab last asked for (--renderer goes over it at launch); why
     /// it is not the one asked for, if it is not; and a count of the renderers made, for the panel's textures.
     api: Api,
@@ -1057,10 +1165,14 @@ impl App {
             [themes.lockable(0), themes.lockable(1)],
         );
         // The config's scene comes first, so that the first write is its theme's. A test reads none.
+        let mut nothing_saved = false;
         let (saved, mut config_status) = match config::load() {
             _ if options.test.is_some() => (None, "not used: --test".to_string()),
             Ok(Some(v)) => (Some(v), "loaded".to_string()),
-            Ok(None) => (None, "nothing saved yet".to_string()),
+            Ok(None) => {
+                nothing_saved = true;
+                (None, "nothing saved yet".to_string())
+            }
             Err(e) => {
                 eprintln!("config: {e}");
                 (None, format!("could not load: {e}"))
@@ -1085,6 +1197,9 @@ impl App {
         let boot_sound = boot_sound::wanted(early("bootSound", native_settings.boot_sound), options.startup, options.restarted, options.test.is_some())
             .then(|| boot_sound::prepare(early("bootSoundVolume", native_settings.boot_sound_volume)));
         let firmware = firmware::Firmware::new(saved.as_ref().map(|v| &v["firmware"]), options.test.is_some(), options.firmware.clone());
+        // The proxy, before anything goes online: the updater's first check, the firmware's download.
+        let network = net::load(options.test.is_some());
+        net::follow(&network);
         // An entry for Start with Windows written before the start told the app so is given the flag.
         if options.test.is_none() {
             autostart::refresh();
@@ -1155,6 +1270,7 @@ impl App {
         config_saved["epilepsyWarningSeen"] = warning_seen.into();
         // The intro's card, at the first start ever, unless it is off; a test's only with --first-start.
         let intro_seen = saved.as_ref().and_then(|v| v["introSeen"].as_bool()).unwrap_or(false);
+        let first_ever = options.first_start || nothing_saved;
         let intro_card = options.first_start || (options.test.is_none() && !intro_seen && native_settings.intro != 0.0);
         config_saved["introSeen"] = (intro_seen || intro_card).into();
         // The frame cap's Auto, the benchmark's choice, unless a cap was chosen by hand since it came.
@@ -1182,8 +1298,9 @@ impl App {
         let machine = machine::load();
         let warning_mode = native_settings.epilepsy_warning.round().clamp(0.0, 2.0) as u8;
         let warning_mode = if native_settings.epilepsy_warning_every != 0.0 || !warning_seen { warning_mode } else { 0 };
-        // A test's frames show none, but with --first-start.
-        let warning_mode = if options.test.is_some() && !options.first_start { 0 } else { warning_mode };
+        // A test's frames show none, but with --first-start or a --set that asks for one.
+        let asked = options.sets.iter().any(|(k, _)| k == "epilepsyWarning");
+        let warning_mode = if options.test.is_some() && !options.first_start && !asked { 0 } else { warning_mode };
         // Whether the title has ever been clicked: its gags come at random from then on.
         let title_clicked = saved.as_ref().and_then(|v| v["titleRandom"].as_bool()).unwrap_or(false);
         panel.title = panel::Title::new(title_clicked);
@@ -1217,7 +1334,9 @@ impl App {
             options,
             gfx: None,
             display: None,
+            hdr_unmet: None,
             hdr_wanted: None,
+            shader_checks: native_settings.shader_checks != 0.0,
             metering: metering::Metering::new(metering_on),
             sim,
             scene,
@@ -1267,6 +1386,8 @@ impl App {
             extras: Vec::new(),
             pretend,
             paused: false,
+            seen: false,
+            darkened: false,
             settings_count: 0,
             settings_request: None,
             close_settings: false,
@@ -1283,12 +1404,16 @@ impl App {
             warning_look: None,
             warning_seen: warning_seen || warning_mode != 0,
             restart_start: false,
+            spare_sim: None,
+            epoch: 0.0,
+            epoch_frame: 0,
             boot_sound,
             firmware,
             sounded: (false, 0, 0),
             intro: None,
             intro_card,
             intro_seen: intro_seen || intro_card,
+            first_ever,
             norb_due: intro_card,
             norb_at: None,
             drawn: NativeSettings::default(),
@@ -1302,13 +1427,15 @@ impl App {
             updater: update::Updater::new(),
             update_consent,
             update_auto: update_auto || update_now,
+            network,
             update_next,
             update_scheduled: true,
             update_tidied: false,
             update_force_first: std::env::var("NAGARE_UPDATE_NOW").is_ok_and(|v| v == "force"),
             card_hits: Vec::new(),
-            update_card_later: None,
-            update_notified: None,
+            update_later: saved.as_ref().and_then(|v| Some((v["updateLater"]["version"].as_str()?.to_string(), v["updateLater"]["until"].as_f64()?))),
+            update_skip: saved.as_ref().and_then(|v| v["updateSkip"].as_str().map(str::to_string)),
+            update_notified: saved.as_ref().and_then(|v| v["updateNotified"].as_str().map(str::to_string)),
             shield: None,
             shield_pending: false,
             settings_cursor: (0.0, 0.0),
@@ -1323,7 +1450,11 @@ impl App {
             retried_at: 0.0,
             recover: None,
             recovered: None,
-            blacken: false,
+            restart_render: false,
+            boot_logo: None,
+            boot_logo_custom: None,
+            boot_image_pick: None,
+            boot_image_text: String::new(),
             maru_chan: maru::Maru::default(),
             maru_heard: maru::Heard::default(),
             lanterns: lantern::Lanterns::default(),
@@ -1343,6 +1474,8 @@ impl App {
             #[cfg(windows)]
             tray: None,
             stash: None,
+            #[cfg(windows)]
+            retiring: None,
             api,
             api_setting,
             api_note: String::new(),
@@ -1350,7 +1483,7 @@ impl App {
             renderer_saved,
             place: None,
             vk_next: None,
-            vk_prepared: (api == Api::Vulkan).then(vk::prepare),
+            vk_prepared: api.backend().map(vk::prepare),
             watchdog: Arc::new(std::sync::Mutex::new("starting".to_string())),
             #[cfg(windows)]
             shrunk: None,
@@ -1382,6 +1515,11 @@ impl App {
         self.intro.as_ref().is_some_and(|i| i.bench_scene(self.frame_now))
     }
 
+    /// Whether the benchmark last measured the CPU while the scene now draws on a GPU.
+    fn measured_on_cpu(&self) -> bool {
+        self.machine.software && self.gfx.as_ref().is_some_and(|g| g.kind != Api::Software)
+    }
+
     /// Whether the benchmark is drawing: frames uncapped.
     fn benchmarking(&self) -> bool {
         self.intro.as_ref().is_some_and(|i| i.uncapped())
@@ -1405,7 +1543,8 @@ impl App {
 
     /// A click at (x, y), in the window's pixels, on a card's button: the question's OK or × (yes) or No, the answer
     /// kept - yes checks a random 1 to 60 minutes later, no turns Auto-check off; or the update card's Install now,
-    /// Later (or ×) and What's new.
+    /// Later (or ×: the card goes for UPDATE_LATER), Skip this version (no card or notification for it again; the
+    /// panel and the tray still offer it) and What's new.
     fn card_click(&mut self, x: f64, y: f64) -> bool {
         if !self.consent_showing() && self.update_card().is_none() {
             return false;
@@ -1422,7 +1561,8 @@ impl App {
                 }
             }
             CardHit::Install => self.install_update(),
-            CardHit::Later => self.update_card_later = self.update_card().map(|c| c.version),
+            CardHit::Later => self.update_later = self.update_card().map(|c| (c.version, update::unix_now() + UPDATE_LATER)),
+            CardHit::Skip => self.update_skip = self.update_card().map(|c| c.version),
             CardHit::Notes => {
                 if let Some(c) = self.update_card() {
                     update::open_page(&update::release_page(&c.version));
@@ -1433,8 +1573,8 @@ impl App {
         true
     }
 
-    /// The card about an update this run has not put away (Later), while nothing else has the screen: a downloaded
-    /// update waiting to be installed, or, for a copy that cannot install one, a version that is out.
+    /// The card about an update neither put away for now (Later) nor skipped, while nothing else has the screen: a
+    /// downloaded update waiting to be installed, or, for a copy that cannot install one, a version that is out.
     fn update_card(&self) -> Option<UpdateCard> {
         if !cfg!(windows) || self.options.test.is_some() || self.intro_showing() || self.warning_look.is_some() || self.consent_showing() {
             return None;
@@ -1451,11 +1591,12 @@ impl App {
             update::Status::Available { version } => UpdateCard { version, size: None },
             _ => return None,
         };
-        (self.update_card_later.as_ref() != Some(&card.version)).then_some(card)
+        let later = self.update_later.as_ref().is_some_and(|(v, until)| *v == card.version && update::unix_now() < *until);
+        (!later && self.update_skip.as_ref() != Some(&card.version)).then_some(card)
     }
 
     /// The tray's part in Software Update: the menu's update item while an update waits - Install, or the release page
-    /// for a copy that cannot install it - and a notification, once a run for each version.
+    /// for a copy that cannot install it - and a notification, once for each version, none for one skipped.
     #[cfg(windows)]
     fn tray_update(&mut self) {
         let auto = self.native_settings.update_auto_install != 0.0;
@@ -1474,7 +1615,7 @@ impl App {
         };
         tray.set_update(label.as_deref());
         if let Some((version, title, text)) = news {
-            if self.update_notified.as_deref() != Some(&version) {
+            if self.update_notified.as_deref() != Some(&version) && self.update_skip.as_deref() != Some(&version) {
                 self.update_notified = Some(version);
                 if let Err(e) = tray.notify(&title, &text, None, tray::Picture::UpdateBox(UPDATE_LOGO)) {
                     eprintln!("tray: could not tell of the update: {e}");
@@ -1554,29 +1695,26 @@ impl App {
         use update::Status;
         let current = version::CURRENT;
         let (text, link) = match self.updater.status() {
-            Status::Idle if self.update_consent.is_none() => (format!("Nagare {current}; not checked yet"), false),
+            Status::Idle if self.update_consent.is_none() => (format!("Nagare {current} · Not checked yet"), false),
             Status::Idle => (format!("Nagare {current}"), false),
-            Status::Checking => ("Checking GitHub for a newer version...".to_string(), false),
-            Status::UpToDate { .. } if self.native_settings.update_channel != 0.0 => {
-                (format!("Nagare {current} is up to date with the latest release"), false)
-            }
-            Status::UpToDate { .. } => (format!("Nagare {current} is up to date"), false),
-            Status::Available { version } => (format!("Nagare {version} is out; this copy was not installed by the installer, so get it from"), true),
+            Status::Checking => (format!("Nagare {current} · Checking GitHub..."), false),
+            Status::UpToDate { .. } => (format!("Nagare {current} · Up to date"), false),
+            Status::Available { version } => (format!("Nagare {version} is out. This copy wasn't installed by the installer: get it from"), true),
             Status::Downloading { version, done, total } => {
-                (format!("Downloading Nagare {version}: {:.0}%", done as f64 / total.max(1) as f64 * 100.0), false)
+                (format!("Nagare {current} · Downloading {version}: {:.0}%", done as f64 / total.max(1) as f64 * 100.0), false)
             }
             Status::Ready { version, .. } if self.native_settings.update_auto_install != 0.0 => {
-                (format!("Nagare {version} is downloaded and checked; it installs once nothing is full screen"), false)
+                (format!("Nagare {current} · {version} is ready, and installs once nothing is full screen"), false)
             }
-            Status::Ready { version, .. } => (format!("Nagare {version} is downloaded and checked, ready to install"), false),
-            Status::Installing { version } => (format!("Installing Nagare {version}; Nagare starts again by itself"), false),
-            Status::Stuck { version } => (format!("Nagare {version} did not install last time; Check now tries again, or get it from"), true),
-            Status::Failed(e) => (format!("The update check failed: {e}"), false),
+            Status::Ready { version, .. } => (format!("Nagare {current} · {version} is ready to install"), false),
+            Status::Installing { version } => (format!("Installing Nagare {version}. Nagare starts again by itself"), false),
+            Status::Stuck { version } => (format!("Nagare {version} didn't install last time. Check Now tries again, or get it from"), true),
+            Status::Failed(e) => (format!("Nagare {current} · The check failed: {e}"), false),
         };
         let next = self.update_next - update::unix_now();
         let when = if self.update_consent == Some(true) && self.update_auto && !self.updater.status().busy() && next > 0.0 {
             let (h, m) = ((next / 3600.0).floor(), ((next % 3600.0) / 60.0).ceil());
-            if h >= 1.0 { format!(" - next check in {h:.0} h {m:.0} min") } else { format!(" - next check in {m:.0} min") }
+            if h >= 1.0 { format!(" · Next check in {h:.0} h {m:.0} min") } else { format!(" · Next check in {m:.0} min") }
         } else {
             String::new()
         };
@@ -1626,12 +1764,14 @@ impl App {
         }
     }
 
-    /// Starts the intro now: the benchmark with `bench`, the card with `card`; the scene's start held under it, and
-    /// played from its beginning after.
-    fn start_intro(&mut self, now: f64, bench: bool, short: bool, card: bool) {
-        let intro = intro::Intro::new(bench, short, false, card, now);
+    /// Starts the intro now, `wall` seconds on the app's clock: the benchmark with `bench`, the card with `card`; the
+    /// scene's start held under it, and played from its beginning after. The intro goes by the app's clock, maru-chan's
+    /// voyage by the scene's.
+    fn start_intro(&mut self, wall: f64, bench: bool, short: bool, card: bool) {
+        let intro = intro::Intro::new(bench, short, false, card, wall);
         if bench {
-            self.maru_chan.sail_now(now);
+            let at = self.scene_clock(wall);
+            self.maru_chan.sail_now(at);
         }
         if intro.running() {
             self.scene.sequence = "none";
@@ -1647,20 +1787,21 @@ impl App {
             let renderer = self.gfx.as_ref().map_or(String::new(), |g| g.renderer.clone());
             let drivers = machine::drivers(&renderer);
             let new_drivers = drivers != self.machine.drivers || self.machine.fps.is_none();
-            let bench = self.options.first_start || (self.options.test.is_none() && new_drivers);
+            let bench = self.options.first_start || (self.options.test.is_none() && (new_drivers || self.measured_on_cpu()));
             // The warning takes its turn within the intro when it shows before the start, now.
             let warning = self.warning.pending() && self.native_settings.epilepsy_warning.round() == 1.0 && (bench || self.intro_card);
             let short = !self.options.first_start && self.machine.fps.is_some();
             let intro = intro::Intro::new(bench, short, warning, self.intro_card, now);
             if intro.running() {
                 if bench {
-                    self.maru_chan.sail_now(now);
+                    self.maru_chan.sail_now(self.scene_clock(now));
                     self.machine.drivers = drivers;
                     // The benchmark has the screen: a window's settings wait until it is over.
                     self.ui_visible = false;
-                    // The first start begins on a clear desktop, the scene black behind the icons.
+                    // The first start begins on a clear desktop, the scene black behind the icons - only the first:
+                    // a benchmark for new drivers leaves the windows as they are.
                     #[cfg(windows)]
-                    if self.wallpaper.is_some() && self.options.test.is_none() {
+                    if self.wallpaper.is_some() && self.options.test.is_none() && self.first_ever {
                         wallpaper::minimize_all();
                     }
                 }
@@ -1670,6 +1811,11 @@ impl App {
             self.choose_pacing();
         }
         self.watch_renderer(now);
+        // Back on a GPU after a benchmark on the CPU - Resources' renderer changed, or a fallback recovered - it runs
+        // again, short, so that the CPU's frame rate does not hold Auto's cap down.
+        if self.options.test.is_none() && self.measured_on_cpu() && !self.intro.as_ref().is_some_and(|i| i.running()) {
+            self.start_intro(now, true, true, false);
+        }
         if self.intro.is_none() {
             return;
         }
@@ -1691,8 +1837,9 @@ impl App {
             self.bench_fade = Some((if intro.short() { BENCH_FADE_MS[0] } else { BENCH_FADE_MS[1] }, false));
         }
         if self.bench_shown && !shown {
-            let n = &self.native_settings;
-            self.maru_chan.dock((n.maru_chan != 0.0).then_some(now));
+            // On the scene's clock, which maru-chan goes by.
+            let since = (self.native_settings.maru_chan != 0.0).then_some(self.scene_clock(now));
+            self.maru_chan.dock(since);
         }
         self.bench_shown = shown;
         if let Some(fps) = step.measured {
@@ -1700,6 +1847,7 @@ impl App {
             self.recovered = None;
             self.machine.fps = Some(fps);
             self.machine.renderer = self.gfx.as_ref().map_or(String::new(), |g| g.api_base.clone());
+            self.machine.software = self.gfx.as_ref().is_some_and(|g| g.kind == Api::Software);
             if self.options.save {
                 if let Err(e) = machine::save(&self.machine) {
                     eprintln!("machine.json: {e}");
@@ -1719,7 +1867,7 @@ impl App {
     fn drawing_best(&self) -> bool {
         let Some(gfx) = &self.gfx else { return true };
         let wave_ok = match &gfx.back {
-            Back::Vk(v) => self.native_settings.gpu_wave == 0.0 || gfx.kind != Api::Vulkan || v.wave_error().is_none(),
+            Back::Vk(v) => self.native_settings.gpu_wave == 0.0 || gfx.kind.backend().is_none() || v.wave_error().is_none(),
             Back::Gl(_) | Back::Soft(_) => true,
         };
         gfx.kind == self.api_setting && wave_ok
@@ -1809,7 +1957,7 @@ impl App {
         let d = &mut self.drawn;
         // Each held at its value, or - a cap - only brought down to it.
         let steam = self.native_settings.software_lite_steam.max(0.0);
-        let holds: [(&'static str, &mut f64, f64, bool); 12] = [
+        let holds: [(&'static str, &mut f64, f64, bool); 14] = [
             ("motionBlur", &mut d.motion_blur, 0.0, false),
             ("discoBeams", &mut d.disco_beams, 0.0, false),
             ("discoFloor", &mut d.disco_floor, 0.0, false),
@@ -1822,7 +1970,9 @@ impl App {
             ("sunGlintGlare", &mut d.sun_glint_glare, 0.0, false),
             ("glareMode", &mut d.glare_mode, 0.0, false),
             // The flakes redraw the mesh, finer than a pixel at half scale; the caustics, some twenty sines a pixel.
-            ("sunFlakes", &mut d.sun_flakes, 0.0, false),
+            ("sunFlakeLayer1", &mut d.sun_flake_layer1, 0.0, false),
+            ("sunFlakeLayer2", &mut d.sun_flake_layer2, 0.0, false),
+            ("sunFlakeLayer3", &mut d.sun_flake_layer3, 0.0, false),
             ("sunCaustics", &mut d.sun_caustics, 0.0, false),
             // The light in the water's buffer is in lines of the screen, not of the canvas, so renderScale spares it.
             ("sunShaftDetail", &mut d.sun_shaft_detail, 128.0, true),
@@ -1920,9 +2070,9 @@ impl App {
         let battery = self.neighbour.as_ref().is_some_and(|w| w.seen().battery);
         let rate = hz / k;
         let rate = if (rate - rate.round()).abs() < 0.05 { format!("{rate:.0}") } else { format!("{rate:.1}") };
-        let battery_line = if battery { format!("On battery now: {rate} FPS at most.") } else { format!("On a battery: {rate} FPS at most.") };
+        let battery = if battery { format!("on battery now, it's at most {rate} FPS") } else { format!("on a battery, it's at most {rate} FPS") };
         format!(
-            "{why}\nLower when needed to keep to {:.0}% of the CPU. {battery_line}\nLeft out: HDR, FXAA, sharpening, the blur, maru-chan's reflection.",
+            "{why}\nThe frame rate drops when needed to stay within {:.0}% of the CPU; {battery}.\nSome features aren't drawn on the CPU, such as HDR, anti-aliasing and sharpening. Settings marks each one.",
             n.software_cpu_share
         )
     }
@@ -2281,9 +2431,10 @@ impl App {
         }
     }
 
-    /// The scene window's attributes: hidden if it is to go behind the icons, and shown only once it is there.
-    /// A window made again in another's place takes its position and size.
-    fn window_attributes(&self, visible: bool) -> winit::window::WindowAttributes {
+    /// The scene window's attributes: always hidden, and dark-titled. `try_gfx` shows it black (blank.rs) - unless it
+    /// is to go behind the icons, where it is shown only once it is there. A window made again in another's place takes
+    /// its position and size.
+    fn window_attributes(&self) -> winit::window::WindowAttributes {
         let attributes = Window::default_attributes()
             .with_title(if self.options.args.is_empty() {
                 PRODUCT.to_string()
@@ -2297,20 +2448,23 @@ impl App {
             })
             .with_resizable(self.options.size.is_none())
             .with_window_icon(logo::window_icon(32))
-            .with_visible(visible);
-        match self.place {
-            Some((position, _)) => attributes.with_position(position),
-            None => attributes,
+            .with_theme(blank::DARK)
+            .with_visible(false);
+        match (self.place, self.options.at) {
+            (Some((position, _)), _) => attributes.with_position(position),
+            (None, Some((x, y))) => attributes.with_position(winit::dpi::PhysicalPosition::new(x, y)),
+            (None, None) => attributes,
         }
     }
 
-    /// Makes the scene's window and its renderer, with the API asked for: Vulkan, or OpenGL - also where Vulkan cannot
-    /// be had, which the panel then says.
+    /// Makes the scene's window and its renderer, with the API asked for - or, where it cannot be had, the next that
+    /// can, which the panel then says.
     fn create_gfx(&mut self, event_loop: &ActiveEventLoop, visible: bool) -> Gfx {
-        // The API asked for first, then the others: Vulkan, OpenGL, and Nagare's software renderer last.
+        // The API asked for first, then the others: Vulkan, Direct3D 12 (Windows), OpenGL, and Nagare's software
+        // renderer last.
         let mut order = vec![self.api];
-        for api in [Api::Vulkan, Api::OpenGl, Api::Software] {
-            if !order.contains(&api) {
+        for api in Api::ORDER {
+            if api.available() && !order.contains(&api) {
                 order.push(api);
             }
         }
@@ -2334,22 +2488,31 @@ impl App {
     /// The window and its renderer with `api`, or why it could not be made. A panic while making it - a driver that
     /// takes no program - is caught and counts as a failure.
     fn try_gfx(&mut self, event_loop: &ActiveEventLoop, api: Api, visible: bool) -> Result<Gfx, String> {
-        // NAGARE_FAIL (opengl, vulkan, software, gpuwave) makes them fail, to try the fallbacks.
-        if forced_failure(api.name()) {
+        // NAGARE_FAIL (opengl, vulkan, d3d12, software, gpuwave) makes them fail, to try the fallbacks.
+        if forced_failure(api.id()) {
             return Err("failed on purpose (NAGARE_FAIL)".into());
         }
+        // Made hidden, then shown black before the renderer starts, which takes a second or two (blank.rs).
+        let shown = |window: &Window| {
+            blank::prepare(window);
+            if visible {
+                blank::show(window);
+            }
+        };
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Gfx, String> {
             if api == Api::Software {
-                let window = event_loop.create_window(self.window_attributes(visible)).map_err(|e| e.to_string())?;
+                let window = event_loop.create_window(self.window_attributes()).map_err(|e| e.to_string())?;
+                shown(&window);
                 return self.build_soft(event_loop, window);
             }
-            if api == Api::Vulkan {
-                let window = event_loop.create_window(self.window_attributes(visible)).map_err(|e| e.to_string())?;
-                return self.build_vk(event_loop, window);
+            if api.backend().is_some() {
+                let window = event_loop.create_window(self.window_attributes()).map_err(|e| e.to_string())?;
+                shown(&window);
+                return self.build_vk(event_loop, window, api);
             }
             let template = ConfigTemplateBuilder::new().with_alpha_size(8);
             let (window, config) = DisplayBuilder::new()
-                .with_window_attributes(Some(self.window_attributes(visible)))
+                .with_window_attributes(Some(self.window_attributes()))
                 .build(event_loop, template, |configs| {
                     // A hardware one - Windows also offers its OpenGL 1.1 software renderer - and, as the page's canvas,
                     // without multisampling where it can.
@@ -2357,6 +2520,7 @@ impl App {
                 })
                 .map_err(|e| format!("no OpenGL configuration: {e}"))?;
             let window = window.ok_or("no window")?;
+            shown(&window);
             let surface_attributes = window.build_surface_attributes(Default::default()).map_err(|e| e.to_string())?;
             let surface =
                 unsafe { config.display().create_window_surface(&config, &surface_attributes) }.map_err(|e| e.to_string())?;
@@ -2372,6 +2536,16 @@ impl App {
             self.display = Self::hwnd(&window).and_then(|h| display::of_window(h as isize));
         }
         let shown = self.display.as_ref().map(|d| format!("; display {}", d.describe())).unwrap_or_default();
+        self.hdr_unmet = match &back {
+            Back::Vk(v) if self.native_settings.hdr_output != 0.0 && !v.hdr_output && self.display.as_ref().is_some_and(|d| d.hdr) => {
+                Some(if kind == Api::Vulkan && cfg!(windows) {
+                    "Windows runs this display in HDR, but the Vulkan driver offers no HDR surface for it - only for the displays it drives itself. Switch to Direct3D 12 under Resources to draw HDR here."
+                } else {
+                    "Windows runs this display in HDR, but this renderer is offered no HDR surface for it, so the scene is drawn in SDR."
+                })
+            }
+            _ => None,
+        };
         eprintln!("{api}, {renderer}{shown}");
         let mut perf = Perf::new(self.options.perf_overlay, gl);
         if self.options.report.is_some() {
@@ -2426,24 +2600,24 @@ impl App {
         let sun = sunglint::SunGl::new(&gl);
         let fxaa = antialias::Fxaa::new(&gl);
         let upscale = antialias::Upscale::default();
-        let back = Back::Gl(Box::new(GlBack { config, surface, context, gl: gl.clone(), egui, overlay, spline, particles, blur, sharpen, fxaa, upscale, maru, disco, sun }));
+        let back = Back::Gl(Box::new(GlBack { config, surface, context, gl: gl.clone(), egui, overlay, spline, particles, blur, sharpen, fxaa, upscale, maru, disco, sun, logo: None }));
         self.finish_gfx(back, Api::OpenGl, window, Some(gl), api, renderer)
     }
 
-    /// Everything that draws into the window with Vulkan.
-    /// Everything that draws into the window through wgpu: Vulkan, or with `software` the system's software rasteriser.
-    fn build_vk(&mut self, event_loop: &ActiveEventLoop, window: Window) -> Result<Gfx, String> {
+    /// Everything that draws into the window through wgpu: with `api`, Vulkan (Metal on macOS) or Direct3D 12.
+    fn build_vk(&mut self, event_loop: &ActiveEventLoop, window: Window, api: Api) -> Result<Gfx, String> {
+        let backend = api.backend().ok_or("not a wgpu renderer")?;
         // The device made as the app started, if it was; one that failed is made again here, to say why.
         let prepared = self.vk_prepared.take().and_then(|job| job.join().ok()?.ok());
-        let mut vk = vk::VkGfx::new(event_loop, &window, prepared, self.native_settings.hdr_output != 0.0)?;
+        let mut vk = vk::VkGfx::new(event_loop, &window, prepared, backend, self.native_settings.hdr_output != 0.0)?;
         if forced_failure("gpuwave") {
             vk.fail_wave("failed on purpose (NAGARE_FAIL)");
         }
-        let (api, renderer) = (vk.api.clone(), vk.renderer.clone());
+        let (name, renderer) = (vk.api.clone(), vk.renderer.clone());
         if let Some(e) = vk.wave_error() {
             eprintln!("the wave's program on the GPU: {e}; the CPU builds the wave");
         }
-        Ok(self.finish_gfx(Back::Vk(Box::new(vk)), Api::Vulkan, window, None, api, renderer))
+        Ok(self.finish_gfx(Back::Vk(Box::new(vk)), api, window, None, name, renderer))
     }
 
     /// The software renderer's window: Nagare's own renderer on the CPU, no graphics device (softgfx.rs).
@@ -2453,6 +2627,33 @@ impl App {
         Ok(self.finish_gfx(Back::Soft(Box::new(back)), Api::Software, window, None, api, renderer))
     }
 
+    /// Puts black on the scene's window and shows it, behind the icons, without drawing the scene: Nagare started in a
+    /// session no one can see yet, and its first frame waits for its user. Black is what the XMB's start begins from.
+    #[cfg(windows)]
+    fn darkness(&mut self) {
+        let Some(gfx) = &mut self.gfx else { return };
+        match &mut gfx.back {
+            Back::Gl(g) => unsafe {
+                let size = gfx.window.inner_size();
+                g.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                g.gl.viewport(0, 0, size.width as i32, size.height as i32);
+                g.gl.disable(glow::SCISSOR_TEST);
+                g.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                g.gl.clear(glow::COLOR_BUFFER_BIT);
+                let _ = g.surface.swap_buffers(&g.context);
+            },
+            Back::Vk(v) => v.black(),
+            Back::Soft(s) => {
+                if let Err(e) = s.blit.frame(&gfx.window, |buffer, w, h| buffer[..w * h].fill(0)) {
+                    eprintln!("darkness: {e}");
+                }
+            }
+        }
+        if let Some(w) = &mut self.wallpaper {
+            w.frame_presented();
+        }
+    }
+
     /// Stops drawing and frees what the GPU holds for the scene: a black frame is shown, then the renderer, and with it
     /// every texture, buffer and program, is dropped. The window stays, black, until `rebuild_gfx` - or, with `hide`
     /// (behind the icons only), goes too: shrunk to a pixel while the renderer still holds it, so that the driver
@@ -2460,6 +2661,8 @@ impl App {
     fn free_gfx(&mut self, hide: bool) {
         self.close_settings_now();
         self.close_extras();
+        #[cfg(windows)]
+        self.retire(true);
         let Some(gfx) = self.gfx.take() else { return };
         let Gfx { back, window, mut perf, .. } = gfx;
         #[cfg(not(windows))]
@@ -2521,6 +2724,78 @@ impl App {
         }
     }
 
+    /// Takes the window a new renderer's replaced from behind the icons and drops its renderer: once the new one shows -
+    /// it has drawn its first frame, or the scene is no longer the wallpaper - or after RETIRE_AFTER, or at once with
+    /// `now` (a stop, another renderer, the end).
+    #[cfg(windows)]
+    fn retire(&mut self, now: bool) {
+        let Some(r) = &self.retiring else { return };
+        let shown = self.wallpaper.as_ref().is_none_or(|w| !w.hidden());
+        if now || shown || r.since.elapsed() >= RETIRE_AFTER {
+            let r = self.retiring.take().unwrap();
+            let why = if shown { "the new one shows" } else if now { "at once" } else { "the new one never drew" };
+            eprintln!("the window replaced behind the icons went after {:.2} s: {why}", r.since.elapsed().as_secs_f64());
+            // While a scene window stands shown behind the icons in its place, the desktop's own wallpaper is left as
+            // it is; otherwise - the scene no longer the wallpaper, or its new window never drawn - it is redrawn where
+            // the old window was.
+            if self.wallpaper.as_ref().is_some_and(|w| !w.hidden()) {
+                r.wallpaper.withdraw();
+            } else {
+                r.wallpaper.detach(false);
+            }
+            drop(r.gfx);
+        }
+    }
+
+    /// The scene's clock in the frame under way, `wall` seconds on the app's: the app's less when the scene last started
+    /// over. A test's counts the frames since, so that its steps are the very ones a start without the warning takes.
+    fn scene_clock(&self, wall: f64) -> f64 {
+        match &self.options.test {
+            Some(t) => self.frames.saturating_sub(1).saturating_sub(self.epoch_frame) as f64 * t.dt,
+            None => (wall - self.epoch).max(0.0),
+        }
+    }
+
+    /// Starts the scene over for the XMB's start played again, at `wall` on the app's clock: every simulation, clock and
+    /// eased state made again as at the app's start - the wave's lines and lattice, the particles (seeded in a test),
+    /// the scene's sets and moments, the music's response, the boot logo, maru-chan, the lanterns, the disco ball, the
+    /// sun and its clouds, the pokes' bounce - and the scene's clock started again from 0, so that the start after the
+    /// epilepsy warning, the intro or the benchmark is the very one a start without them shows (in a test, to the byte).
+    /// The settings, their locks and what the theme last wrote, the input and the renderer stay; the renderer's own
+    /// eased state starts again on its next frame (`restart_render`). The simulations' start takes a tenth of a second
+    /// or so: they are made ahead, on a thread, while the warning or the intro stands (`spare_sim`), and if they are
+    /// not done the scene's clock starts once they are, so the start loses none of its frames.
+    fn restart_scene(&mut self, wall: f64, index: u64) {
+        let made = Instant::now();
+        let seed = self.options.test.as_ref().map(|_| 1);
+        self.sim = self.spare_sim.take().unwrap_or_else(|| Later::spawn("simulations' start again", move || Sim::new(seed)));
+        // Made, if the thread had not finished: the clock below waits for it.
+        let _ = &*self.sim;
+        self.themes.restart();
+        self.time = 0.0;
+        self.last = None;
+        self.steps = (0, 0);
+        self.poke = Poke::default();
+        self.audio_response = audio::Response::default();
+        self.season_pass = scene::SeasonPass::default();
+        self.boot_logo = None;
+        self.maru_chan = maru::Maru::default();
+        self.maru_heard = maru::Heard::default();
+        self.lanterns = lantern::Lanterns::default();
+        self.disco = disco::Disco::default();
+        self.sun_glint = None;
+        self.sun_ease = sunglint::SunEase::default();
+        self.stars = sunglint::Stars::default();
+        self.clouds = sunglint::Clouds::default();
+        self.wave_light = wavelight::WaveLight::default();
+        self.restart_render = true;
+        // A test's clock counts frames, which the making does not take; the wall's goes on meanwhile.
+        let making = made.elapsed().as_secs_f64();
+        self.epoch = wall + if self.options.test.is_none() { making } else { 0.0 };
+        self.epoch_frame = index;
+        eprintln!("the scene starts over at {wall:.3} s, for the XMB's start played again ({:.1} ms)", making * 1000.0);
+    }
+
     /// Makes again what `free_gfx` dropped, with the API it had.
     fn rebuild_gfx(&mut self, event_loop: &ActiveEventLoop) {
         let Some(Stash { window, gl }) = self.stash.take() else { return };
@@ -2534,12 +2809,12 @@ impl App {
                 Ok(gfx) => gfx,
                 Err(e) => panic!("the software renderer could not start again: {e}"),
             },
-            None => match self.build_vk(event_loop, window) {
+            None => match self.build_vk(event_loop, window, self.api) {
                 Ok(gfx) => gfx,
                 Err(e) => {
                     eprintln!("{}: {e}", self.api.name());
                     self.api_note = format!("{} could not start again ({e})", self.api.name());
-                    self.api = Api::OpenGl;
+                    self.api = self.api.next();
                     self.remake_gfx(event_loop);
                     return;
                 }
@@ -2558,13 +2833,11 @@ impl App {
         self.close_settings_now();
         self.close_extras();
         #[cfg(windows)]
-        let was_wallpaper = match self.wallpaper.take() {
-            Some(w) => {
-                w.detach(false);
-                true
-            }
-            None => false,
-        };
+        self.retire(true);
+        #[cfg(windows)]
+        let mut old_wallpaper = self.wallpaper.take();
+        #[cfg(windows)]
+        let was_wallpaper = old_wallpaper.is_some();
         #[cfg(not(windows))]
         let was_wallpaper = false;
         if let Some(mut gfx) = self.gfx.take() {
@@ -2585,6 +2858,19 @@ impl App {
                     }
                 }
             }
+            // Behind the icons the old window stays up, its last frame in it, until the new one has drawn its first:
+            // its hotkey goes to the new one.
+            #[cfg(windows)]
+            if let Some(w) = old_wallpaper.take() {
+                if let Some(hwnd) = Self::hwnd(&gfx.window) {
+                    wallpaper::unregister_hotkey(hwnd);
+                }
+                self.retiring = Some(Retiring { gfx, wallpaper: w, since: Instant::now() });
+            }
+        }
+        #[cfg(windows)]
+        if let Some(w) = old_wallpaper {
+            w.detach(false);
         }
         self.stash = None;
         #[cfg(windows)]
@@ -2638,20 +2924,20 @@ impl App {
                 });
             }
             if better || drivers_changed {
-                let now = self.start.elapsed().as_secs_f64();
+                let wall = self.start.elapsed().as_secs_f64();
                 // Once the first start's has run, a benchmark is short.
-                self.start_intro(now, true, self.machine.fps.is_some(), false);
+                self.start_intro(wall, true, self.machine.fps.is_some(), false);
             }
             return;
         }
-        // A Vulkan device that stopped working - an error outside a scope, the device lost - gives way to the next.
+        // A wgpu device that stopped working - an error outside a scope, the device lost - gives way to the next.
         let failure = match self.gfx.as_ref().map(|g| &g.back) {
             Some(Back::Vk(v)) => v.failure(),
             _ => None,
         };
         if let Some(e) = failure {
             let from = self.api;
-            self.api = if from == Api::Vulkan { Api::OpenGl } else { Api::Vulkan };
+            self.api = from.next();
             eprintln!("{} failed ({e}); switching to {}", from.name(), self.api.name());
             self.remake_gfx(event_loop);
             self.api_note = format!("{} failed ({e}); drawing with {}", from.name(), self.api.name());
@@ -2663,12 +2949,22 @@ impl App {
             None => self.hdr_wanted = Some(want_hdr),
             Some(had) if had != want_hdr => {
                 self.hdr_wanted = Some(want_hdr);
-                if self.gfx.as_ref().is_some_and(|g| g.kind == Api::Vulkan) {
+                if self.gfx.as_ref().is_some_and(|g| g.kind.backend().is_some()) {
                     eprintln!("HDR output {}: making the window again", if want_hdr { "on" } else { "off" });
                     self.remake_gfx(event_loop);
                 }
             }
             _ => {}
+        }
+        // shaderChecks on or off: the programs are made with the renderer, so it is made again (vk/gpu.rs).
+        let want_checks = self.native_settings.shader_checks != 0.0;
+        if want_checks != self.shader_checks {
+            self.shader_checks = want_checks;
+            vk::gpu::set_shader_checks(want_checks);
+            if self.gfx.as_ref().is_some_and(|g| g.kind.backend().is_some()) {
+                eprintln!("shader checks {}: making the renderer again", if want_checks { "on" } else { "off" });
+                self.remake_gfx(event_loop);
+            }
         }
         let wanted = Api::from_setting(self.native_settings.renderer);
         if wanted == self.api_setting {
@@ -2919,7 +3215,8 @@ impl App {
         let count = wave::subframe_count(n.motion_blur != 0.0, n.motion_blur_hz, dt);
         let at = |t: f64| {
             let (gain, bounce) = self.audio_response.at(n, t);
-            (self.poke_dolly(t) + bounce, gain)
+            // The pokes are timed on the app's clock, the sub-frames on the scene's.
+            (self.poke_dolly(t + self.epoch) + bounce, gain)
         };
         let subframes: Vec<(f64, f64)> = (0..count).map(|i| at(now - dt * (count - 1 - i) as f64 / count as f64)).collect();
         // NAGARE_SUBFRAMES=n draws n sub-frames, unmoved, whatever moves: a check that their sum, averaged, is the
@@ -3119,6 +3416,7 @@ impl App {
             ae_state,
             display: self.display.as_ref().map_or_else(|| "display: not reported".to_string(), |d| format!("display: {}", d.describe())),
             vulkan: !api.starts_with("OpenGL"),
+            hdr_unmet: self.hdr_unmet,
             software: api.starts_with("Software"),
             metering: &mut self.metering.on,
             pretend_open: self.extras.iter().any(|x| x.monitor.is_none()),
@@ -3130,6 +3428,8 @@ impl App {
             config_status: &self.config_status,
             media: &self.media_text,
             firmware: &self.firmware,
+            boot_image: &self.boot_image_text,
+            boot_image_picking: self.boot_image_pick.is_some(),
             audio: &self.audio_text,
             is_wallpaper,
             standalone,
@@ -3144,9 +3444,12 @@ impl App {
             season_month: self.season_month,
             recorder: self.recorder.as_deref().unwrap_or(""),
             update_auto: &mut self.update_auto,
+            update_channel: self.native_settings.update_channel.round() as u8,
+            network: &mut self.network,
             update_status: &update_status,
             update_link,
             update_ready,
+            update_notes: self.updater.notes(),
         };
         let actions = self.panel.ui(
             ctx,
@@ -3230,15 +3533,15 @@ impl App {
     }
 
     fn frame(&mut self) {
-        // A test's clock moves on exactly its step a frame; otherwise it is the wall's.
-        let now = match &self.options.test {
-            Some(t) => self.frames as f64 * t.dt,
+        // The app's clock, `wall`: a test's moves on exactly its step a frame; otherwise it is the wall's. The interface,
+        // the intro and the warning go by it; the scene by its own, `now`, which starts again from 0 with the XMB's
+        // start played again (`restart_scene`).
+        let index = self.frames;
+        let wall = match &self.options.test {
+            Some(t) => index as f64 * t.dt,
             None => self.start.elapsed().as_secs_f64(),
         };
         self.frames += 1;
-        let dt = self.last.map_or(0.0, |l| (now - l).max(0.0));
-        self.last = Some(now);
-        self.time += dt;
         // The frame rate and the overlay go by the wall clock, a test's too.
         let begun = Instant::now();
         let wall_dt = self.wall_last.map_or(0.0, |l| (begun - l).as_secs_f64());
@@ -3249,13 +3552,29 @@ impl App {
             let weight = if smooth > 0.0 { 1.0 - (-wall_dt / smooth).exp() } else { 1.0 };
             self.shutter_fps += (1.0 / wall_dt - self.shutter_fps) * weight;
         }
-        self.frame_now = now;
+        self.frame_now = wall;
         self.firmware.poll();
+        self.poll_boot_image();
         let n = &self.native_settings;
-        nagare_scene::firmware::set_active(self.firmware.active(n.firmware_months != 0.0, n.firmware_iridescent != 0.0, n.firmware_fonts != 0.0));
-        ui_sound::set(self.firmware.sounds(), n);
+        nagare_scene::firmware::set_active(self.firmware.active(n.firmware_months != 0.0, n.firmware_iridescent != 0.0, n.firmware_fonts != 0.0, n.firmware_boot_logo != 0.0));
+        let (assets, silent) = self.firmware.interface();
+        ui_sound::set(assets, silent, n);
         self.sound_notices();
-        self.run_intro(now);
+        self.run_intro(wall);
+        // The simulations the XMB's start played again starts from, made meanwhile on a thread of their own while the
+        // warning or the intro stands before it, so that the scene starts over without holding a frame.
+        if self.spare_sim.is_none() && (self.intro_showing() || self.warning.before_start()) {
+            let seed = self.options.test.as_ref().map(|_| 1);
+            self.spare_sim = Some(Later::spawn("simulations' start again", move || Sim::new(seed)));
+        }
+        // The XMB's start played again - after the epilepsy warning, the intro or the benchmark - starts the scene over.
+        if self.restart_start {
+            self.restart_scene(wall, index);
+        }
+        let now = self.scene_clock(wall);
+        let dt = self.last.map_or(0.0, |l| (now - l).max(0.0));
+        self.last = Some(now);
+        self.time += dt;
         self.follow_auto_cap();
         self.govern_software();
         let fps_before = self.max_fps;
@@ -3300,7 +3619,7 @@ impl App {
             Some(t) => t.date + chrono::TimeDelta::microseconds((now * 1e6) as i64),
             None => chrono::Local::now().naive_local(),
         }) };
-        while self.options.sets_at.first().is_some_and(|(at, _, _)| now >= *at) {
+        while self.options.sets_at.first().is_some_and(|(at, _, _)| wall >= *at) {
             let (_, key, value) = self.options.sets_at.remove(0);
             // The scene's music too, as --set takes it.
             if key == "musicPlaying" {
@@ -3328,23 +3647,22 @@ impl App {
             // The XMB's start at last, after the first start's card: the tray icon's word comes a while into it.
             if self.norb_due && !self.intro.as_ref().is_some_and(|i| i.running()) {
                 self.norb_due = false;
-                self.norb_at = Some(now + NORB_SEC);
+                self.norb_at = Some(wall + NORB_SEC);
             }
             if self.native_settings.start_transition.round() == 1.0 {
                 self.bench_fade = Some((self.particle_settings.background_fade_ms, false));
             } else {
                 self.scene.sequence = "coldboot";
-                self.blacken = true;
             }
-            self.xmb_at = now;
+            self.xmb_at = wall;
             self.restart_start = false;
         }
-        let (look, restart) = self.warning.update(now, &self.native_settings);
+        let (look, restart) = self.warning.update(wall, &self.native_settings);
         self.warning_look = look;
         // Within the intro, the warning hands over to the card, if it comes, which then starts the XMB's start.
         let restart = match &mut self.intro {
             // The card begins as the warning's black has gone.
-            Some(intro) if restart && intro.running() => intro.warning_done(now + self.native_settings.epilepsy_warning_fade_sec.max(0.0)).finished,
+            Some(intro) if restart && intro.running() => intro.warning_done(wall + self.native_settings.epilepsy_warning_fade_sec.max(0.0)).finished,
             _ => restart,
         };
         if restart {
@@ -3365,7 +3683,7 @@ impl App {
                 cue.go();
             }
         }
-        let auto_music = self.auto_music(now);
+        let auto_music = self.auto_music(wall);
         self.themes.music_clock =
             if self.native_settings.music_colour_choice != 0.0 { self.native_settings.music_colour_mix } else { 0.0 };
         // The benchmark's moment is its own: no music, no month held by Theme Settings' Colour nor its Brightness, no
@@ -3425,7 +3743,7 @@ impl App {
         self.season_text = self.season_status(now);
         self.season_month = self.season_pass.status(&self.native_settings, now).filter(|_| self.themes.season_held(&self.scene).is_none()).map(|s| s.month);
         gfx.perf.lap(Stage::Scene);
-        if self.gear.as_ref().is_some_and(|g| now - g.at > GEAR_SEC) {
+        if self.gear.as_ref().is_some_and(|g| wall - g.at > GEAR_SEC) {
             self.gear = None;
         }
         self.listen(now, dt);
@@ -3433,7 +3751,7 @@ impl App {
         wave::set_subframes(&subframes);
         gfx.perf.lap(Stage::Listen);
 
-        let f = FrameAt { now, dt, date, fade, gamma, moment, width, height, scale, hdr };
+        let f = FrameAt { now, wall, dt, date, fade, gamma, moment, width, height, scale, hdr };
         let actions = match gfx.back {
             Back::Gl(_) => self.frame_gl(&mut gfx, &f),
             Back::Vk(_) => self.frame_vk(&mut gfx, &f),
@@ -3494,10 +3812,13 @@ impl App {
         gfx.perf.lap(Stage::Pacing);
         gfx.perf.end_frame();
         self.gfx = Some(gfx);
+        self.seen = true;
         #[cfg(windows)]
         if let Some(w) = &mut self.wallpaper {
             w.frame_presented();
         }
+        #[cfg(windows)]
+        self.retire(false);
 
         if actions.hide_ui {
             self.ui_visible = false;
@@ -3536,7 +3857,7 @@ impl App {
             self.pretend = !self.pretend;
         }
         if actions.warning_now {
-            self.warning.show_now(now, &self.native_settings);
+            self.warning.show_now(wall, &self.native_settings);
         }
         if actions.firmware_choose {
             self.firmware.pick();
@@ -3546,6 +3867,28 @@ impl App {
         }
         if actions.firmware_forget {
             self.firmware.forget();
+        }
+        if actions.firmware_download {
+            self.firmware.download();
+        }
+        // The Network settings committed: followed from the next request on, and kept in network.json.
+        if actions.network_commit {
+            net::follow(&self.network);
+            if self.options.test.is_none() {
+                if let Err(e) = net::save(&self.network) {
+                    eprintln!("network: {e}");
+                }
+            }
+        }
+        if actions.firmware_update_file {
+            self.firmware.pick_update();
+        }
+        if actions.boot_image_choose && self.boot_image_pick.is_none() && self.options.test.is_none() {
+            self.boot_image_pick = Some(boot_image::pick());
+        }
+        if actions.boot_image_remove {
+            boot_image::remove();
+            self.boot_image_text.clear();
         }
         if actions.boot_sound_now {
             boot_sound::play_now(self.native_settings.boot_sound_volume);
@@ -3560,7 +3903,7 @@ impl App {
             } else {
                 self.ui_visible = false;
             }
-            self.start_intro(now, actions.benchmark.is_some(), actions.benchmark == Some(true), actions.intro_now);
+            self.start_intro(wall, actions.benchmark.is_some(), actions.benchmark == Some(true), actions.intro_now);
         }
         if actions.reveal_config {
             if let Err(e) = config::reveal() {
@@ -3587,7 +3930,7 @@ impl App {
     #[allow(clippy::needless_option_as_deref)]
     fn run_particles(&mut self, window: &Window, f: &FrameAt, mut gpu: Option<&mut (dyn particles_sim::GpuTask + '_)>) {
         #[cfg(windows)]
-        self.desktop_pointer(window, f.now, f.width as f64, f.height as f64, f.scale);
+        self.desktop_pointer(window, f.wall, f.width as f64, f.height as f64, f.scale);
         #[cfg(not(windows))]
         let _ = window;
         let poll = self.input.poll(f.dt, self.particle_settings.mouse_accel_to_g, self.particle_settings.mouse_yaw_gain);
@@ -3611,7 +3954,7 @@ impl App {
             gpu.as_deref_mut(),
         );
         // Raw particle-pool dumps for the CPU-vs-GPU comparison.
-        let dumps = self.due_particle_dumps(f.now);
+        let dumps = self.due_particle_dumps(f.wall);
         if !dumps.is_empty() {
             // Read the whole GPU-resident pool into the CPU pool first, so the dump has the real positions/quaternions
             // (the per-step sync only carries the life column). Test-only; it waits on the GPU.
@@ -3718,7 +4061,7 @@ impl App {
         let (api, renderer, tex, update_logo) = gfx_info;
         let mut actions = panel::Actions::default();
         if let Some(intro) = &self.intro {
-            intro.paint(ctx, f.now, &self.native_settings);
+            intro.paint(ctx, f.wall, &self.native_settings);
         }
         if let Some(look) = self.warning_look {
             warning::paint(ctx, &look, &self.native_settings);
@@ -3726,7 +4069,7 @@ impl App {
         if self.ui_visible {
             actions = self.panel_ui(ctx, perf_level, api, renderer, f.date, f.moment.date, ae_state, Some(self.ae_look(f)), None);
         }
-        let now = f.now;
+        let now = f.wall;
         if let Some((left, alpha)) = self.poke_hint(now) {
             let s = f.scale as f32;
             let (x, y) = self.poke.at;
@@ -3750,19 +4093,22 @@ impl App {
         if self.consent_showing() {
             self.card_hits = card(ctx, f.scale, update_logo, "Software Update", CONSENT_TEXT, &[("OK", CardHit::Yes), ("No, don't check", CardHit::No)], CardHit::Yes);
         } else if let Some(c) = self.update_card() {
+            // The release's highlights first, as its signed manifest gives them, then what installing does.
+            let notes: String = self.updater.notes().iter().map(|n| format!("•  {n}\n")).collect();
+            let notes = if notes.is_empty() { notes } else { notes + "\n" };
             let (title, body, buttons): (String, String, &[(&str, CardHit)]) = match c.size {
                 Some(size) => (
                     format!("Nagare {} is ready to install", c.version),
                     format!(
-                        "Downloaded and checked: {:.1} MB, signed with Nagare's release key. Installing closes Nagare for a few seconds, then starts it again; your settings stay as they are.",
+                        "{notes}Downloaded and checked: {:.1} MB, signed with Nagare's release key. Installing closes Nagare for a few seconds, then starts it again; your settings stay as they are.",
                         size as f64 / 1_000_000.0
                     ),
-                    &[("Install now", CardHit::Install), ("Later", CardHit::Later), ("What's new", CardHit::Notes)],
+                    &[("Install now", CardHit::Install), ("Later", CardHit::Later), ("Skip this version", CardHit::Skip), ("What's new", CardHit::Notes)],
                 ),
                 None => (
                     format!("Nagare {} is out", c.version),
-                    "This copy was not installed by the installer, so it cannot update itself: get the new version from its release page.".to_string(),
-                    &[("Open the release page", CardHit::Notes), ("Later", CardHit::Later)],
+                    format!("{notes}This copy was not installed by the installer, so it cannot update itself: get the new version from its release page."),
+                    &[("Open the release page", CardHit::Notes), ("Later", CardHit::Later), ("Skip this version", CardHit::Skip)],
                 ),
             };
             self.card_hits = card(ctx, f.scale, update_logo, &title, &body, buttons, CardHit::Later);
@@ -3831,7 +4177,7 @@ impl App {
     fn ae_look(&self, f: &FrameAt) -> metering::Look {
         let n = &self.drawn;
         let hdr = f.hdr.as_ref();
-        let range = hdr.map_or(1.0, |h| h.range());
+        let top = hdr.map_or(1.0, |h| h.top());
         let (base, meter) = auto_exposure::targets(n, None);
         let (target, _) = auto_exposure::targets(n, hdr);
         let (mean_low, mean_high) = auto_exposure::mean_band(n);
@@ -3849,12 +4195,12 @@ impl App {
             enabled: n.ae_enabled != 0.0,
             target,
             base_target: base,
-            pull_above: n.ae_pull_above as f32 * range,
+            pull_above: n.ae_pull_above as f32 * top,
             quantile: n.ae_percentile.clamp(0.0, 1.0) as f32,
             max_push: n.ae_max_push.max(0.0) as f32,
             max_pull: n.ae_max_pull.max(0.0) as f32,
             long_range: n.ae_long_range as f32,
-            range,
+            range: top,
             nits: hdr.map(|h| (h.white_nits, h.peak_nits)),
             metric: match n.ae_metering.round() as i32 { 0 => "brightest channel", 2 => "perceived brightness", _ => "luminance" },
             zones_across: n.ae_zones as f32,
@@ -4062,9 +4408,8 @@ impl App {
             gl.disable(glow::FRAMEBUFFER_SRGB);
             gl.color_mask(true, true, true, true);
         }
-        if std::mem::take(&mut self.blacken) {
-            g.spline.blacken_backdrop();
-            g.spline.reset_ae();
+        if std::mem::take(&mut self.restart_render) {
+            g.spline.restart();
         }
         self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), true);
         gfx.perf.lap(Stage::WaveSim);
@@ -4123,6 +4468,11 @@ impl App {
             gfx.perf.gpu_end();
         }
         g.spline.draw_wireframe(gl, &self.drawn, width, height);
+        if let Some((raf, frame)) = self.boot_logo_frame(now, width as u32, height as u32) {
+            g.logo.get_or_insert_with(|| bootlogo::BootLogo::new(gl)).draw(gl, &raf, &frame, width, height);
+        } else if let Some(logo) = g.logo.as_mut() {
+            logo.release(gl);
+        }
         gfx.perf.lap(Stage::Maru);
         // The sharpening, then FXAA: last, so that what it smooths is not sharpened back.
         if let Some(look) = sharpen::uniforms(&self.drawn) {
@@ -4144,7 +4494,7 @@ impl App {
         }
         let (width, height) = (full_width, full_height);
         gfx.perf.lap(Stage::Sharpen);
-        self.after_particles(&mut gfx.perf, now);
+        self.after_particles(&mut gfx.perf, f.wall);
 
         // The scene as drawn, blurred for the settings' background: the panel's, or the settings window's when it shows
         // the scene. Its copies are freed while nothing shows it.
@@ -4169,11 +4519,11 @@ impl App {
         let ae_state = if ae_on && (showing_ae || self.metering.on || !self.extras.is_empty()) { g.spline.auto_exposure(gl) } else { crate::auto_exposure::Reading::default() };
         if self.metering.on || showing_ae {
             if let Some(s) = g.spline.take_snapshot() {
-                self.metering.take(now, s);
+                self.metering.take(f.wall, s);
             }
         }
         let mut actions = panel::Actions::default();
-        if self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
+        if self.ui_visible || self.gear.is_some() || self.poke_hint(f.wall).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
             let level = &mut gfx.perf.level;
             g.egui.run(&gfx.window, |ui| {
                 actions = self.scene_ui(ui.ctx(), level, (&gfx.api, &gfx.renderer, gfx.gear.as_ref(), gfx.update_logo.as_ref()), f, ae_state);
@@ -4195,14 +4545,14 @@ impl App {
         }
 
         // The shots due by now, before the overlay: the scene, and the panel where it shows.
-        for (at, path) in self.due_shots(now) {
+        for (at, path) in self.due_shots(f.wall) {
             match screenshot(gl, width, height, &path) {
                 Ok(()) => println!("shot at {at} s (frame {}): {}", self.frames - 1, path.display()),
                 Err(e) => eprintln!("shot {}: {e}", path.display()),
             }
         }
         // Wave-mesh dumps (OpenGL always builds the wave on the CPU).
-        for (at, path) in self.due_dumps(now) {
+        for (at, path) in self.due_dumps(f.wall) {
             match dump_wave_mesh(&self.sim.wave.mesh, &path) {
                 Ok(()) => println!("wave dump at {at} s (frame {}, CPU): {}", self.frames - 1, path.display()),
                 Err(e) => eprintln!("{e}"),
@@ -4298,12 +4648,11 @@ impl App {
         }
         // `lostonce` loses the first device only, so that the renderer's return can be tried.
         let lost_once = || forced_failure("lostonce") && !LOST_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed);
-        if now > 2.0 && (forced_failure("lost") || lost_once()) {
+        if f.wall > 2.0 && (forced_failure("lost") || lost_once()) {
             vk.fail("lost on purpose (NAGARE_FAIL)");
         }
-        if std::mem::take(&mut self.blacken) {
-            vk.blacken_backdrop();
-            vk.reset_ae();
+        if std::mem::take(&mut self.restart_render) {
+            vk.restart();
         }
         self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), !gpu_wave);
         gfx.perf.lap(Stage::WaveSim);
@@ -4341,8 +4690,13 @@ impl App {
             vk.gpu_end();
         }
         vk.draw_wireframe(&self.drawn);
+        let logo = vk.canvas_size().and_then(|(w, h)| self.boot_logo_frame(now, w, h));
+        match logo {
+            Some((raf, frame)) => vk.draw_boot_logo(&raf, &frame),
+            None => vk.release_boot_logo(),
+        }
         gfx.perf.lap(Stage::Maru);
-        self.after_particles(&mut gfx.perf, now);
+        self.after_particles(&mut gfx.perf, f.wall);
 
         let blur_on = self.drawn.blur_enabled != 0.0;
         if self.blur_wanted() {
@@ -4364,12 +4718,12 @@ impl App {
         let ae_state = if ae_on && (showing_ae || self.metering.on || !self.extras.is_empty()) { vk.auto_exposure() } else { crate::auto_exposure::Reading::default() };
         if self.metering.on || showing_ae {
             if let Some(s) = vk.take_snapshot() {
-                self.metering.take(now, s);
+                self.metering.take(f.wall, s);
             }
         }
         let mut actions = panel::Actions::default();
         let size = [width as u32, height as u32];
-        if self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
+        if self.ui_visible || self.gear.is_some() || self.poke_hint(f.wall).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some() {
             let level = &mut gfx.perf.level;
             vk.egui.run(&gfx.window, |ui| {
                 actions = self.scene_ui(ui.ctx(), level, (&gfx.api, &gfx.renderer, gfx.gear.as_ref(), gfx.update_logo.as_ref()), f, ae_state);
@@ -4391,7 +4745,7 @@ impl App {
             gfx.perf.lap(Stage::Panel);
         }
 
-        let shots = self.due_shots(now);
+        let shots = self.due_shots(f.wall);
         let ae = (ae_on && gfx.perf.detailed()).then(|| vk.auto_exposure());
         let look = self.metering_look(f);
         let inset = self.work_insets(&gfx.window);
@@ -4415,7 +4769,7 @@ impl App {
             println!("shot at {at} s (frame {}): {}", self.frames - 1, path.display());
         }
         // Wave-mesh dumps: the GPU's mesh, read back, when gpuWave built it this frame; otherwise the CPU's.
-        for (at, path) in self.due_dumps(now) {
+        for (at, path) in self.due_dumps(f.wall) {
             let (mesh, src) = match vk.wave_mesh_gpu() {
                 Some(m) => (m, "GPU"),
                 None => (self.sim.wave.mesh.clone(), "CPU"),
@@ -4463,9 +4817,8 @@ impl App {
         crate::postprocess::set_frame_rate(self.shutter_rate(f.dt));
         let Back::Soft(sb) = &mut gfx.back else { unreachable!() };
         let (width, height, scale, now, dt) = (f.width, f.height, f.scale, f.now, f.dt);
-        if std::mem::take(&mut self.blacken) {
-            sb.scene.blacken_backdrop();
-            sb.scene.reset_ae();
+        if std::mem::take(&mut self.restart_render) {
+            sb.scene.restart();
         }
         self.sim.update_wave(&self.wave_settings, dt, width, height, self.scene.sequence, f.fade.as_ref(), true);
         gfx.perf.lap(Stage::WaveSim);
@@ -4495,9 +4848,13 @@ impl App {
         if scene_dt.is_some() {
             sb.scene.draw_maru(&self.maru_chan, self.sim.fade.value as f32);
             sb.scene.draw_wireframe(&self.sim.wave, &self.drawn);
+            let (_, cw, ch) = sb.scene.canvas();
+            if let Some((raf, frame)) = self.boot_logo_frame(now, cw as u32, ch as u32) {
+                sb.scene.draw_boot_logo(&raf, &frame);
+            }
         }
         gfx.perf.lap(Stage::Maru);
-        self.after_particles(&mut gfx.perf, now);
+        self.after_particles(&mut gfx.perf, f.wall);
 
         let ae_on = self.native_settings.ae_enabled != 0.0;
         let showing_ae = self.ui_visible || self.settings_window.is_some();
@@ -4507,7 +4864,7 @@ impl App {
         let ae_state = if ae_on { sb.scene.auto_exposure() } else { crate::auto_exposure::Reading::default() };
         let mut actions = panel::Actions::default();
         let size = [width as u32, height as u32];
-        let ui = self.ui_visible || self.gear.is_some() || self.poke_hint(f.now).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some();
+        let ui = self.ui_visible || self.gear.is_some() || self.poke_hint(f.wall).is_some() || self.warning_look.is_some() || self.intro_showing() || self.tip_showing() || self.consent_showing() || self.update_card().is_some();
         if ui {
             let level = &mut gfx.perf.level;
             sb.egui.run(&gfx.window, |ui| {
@@ -4516,7 +4873,7 @@ impl App {
             gfx.perf.lap(Stage::Panel);
         }
 
-        let shots = self.due_shots(now);
+        let shots = self.due_shots(f.wall);
         let ae = (ae_on && gfx.perf.detailed()).then(|| sb.scene.auto_exposure());
         let look = self.metering_look(f);
         let inset = self.work_insets(&gfx.window);
@@ -4537,7 +4894,7 @@ impl App {
             }
             println!("shot at {at} s (frame {}): {}", self.frames - 1, path.display());
         }
-        for (at, path) in self.due_dumps(now) {
+        for (at, path) in self.due_dumps(f.wall) {
             match dump_wave_mesh(&self.sim.wave.mesh, &path) {
                 Ok(()) => println!("wave dump at {at} s (frame {}, CPU): {}", self.frames - 1, path.display()),
                 Err(e) => eprintln!("{e}"),
@@ -4563,6 +4920,112 @@ impl App {
         }
         gfx.perf.lap(Stage::Extras);
         actions
+    }
+
+    /// The scene the boot logo plays: the firmware's own, or - aligned elsewhere, or with the user's image - the one
+    /// `raf::customised` makes of it, kept while nothing it is made of changes. With bootLogoImage Yours and no image,
+    /// or one that will not read, the console's logo, aligned.
+    fn boot_logo_scene(&mut self, raf: Arc<nagare_scene::raf::Raf>) -> Arc<nagare_scene::raf::Raf> {
+        let align = nagare_scene::raf::Align::from_setting(self.drawn.boot_logo_align);
+        // Under --test, only an image NAGARE_BOOT_IMAGE names: never the user's own.
+        let wanted = self.drawn.boot_logo_image != 0.0 && (self.options.test.is_none() || std::env::var_os("NAGARE_BOOT_IMAGE").is_some());
+        let stamp = if wanted { boot_image::stamp() } else { None };
+        if align == nagare_scene::raf::Align::Right && stamp.is_none() {
+            self.boot_logo_custom = None;
+            return raf;
+        }
+        let key = (Arc::as_ptr(&raf) as usize, stamp, align);
+        if let Some((k, custom)) = &self.boot_logo_custom {
+            if *k == key {
+                return custom.clone();
+            }
+        }
+        let image = stamp.and_then(|_| match boot_image::load() {
+            Ok(image) => {
+                self.boot_image_text = format!("{}, {} × {}", boot_image::FILE, image.width, image.height);
+                Some(image)
+            }
+            Err(e) => {
+                self.boot_image_text = format!("{}: {e}", boot_image::FILE);
+                None
+            }
+        });
+        let custom = Arc::new(nagare_scene::raf::customised(&raf, image.as_ref(), align));
+        self.boot_logo_custom = Some((key, custom.clone()));
+        custom
+    }
+
+    /// Takes in the file the boot image's picker returned, copying it beside the config.
+    fn poll_boot_image(&mut self) {
+        let Some(rx) = &self.boot_image_pick else { return };
+        match rx.try_recv() {
+            Ok(picked) => {
+                self.boot_image_pick = None;
+                if let Some(p) = picked {
+                    match boot_image::import(&p) {
+                        Ok(()) => {
+                            self.boot_image_text.clear();
+                            self.boot_logo_custom = None;
+                            // Through the panel, as if by hand: so it is marked, and kept in the config.
+                            if self.native_settings.boot_logo_image == 0.0 {
+                                let (p, w, n) = (&mut self.particle_settings, &mut self.wave_settings, &mut self.native_settings);
+                                self.panel.set_any("bootLogoImage", 1.0, p, w, n);
+                            }
+                        }
+                        Err(e) => self.boot_image_text = format!("Not used: {e}"),
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.boot_image_pick = None,
+            Err(_) => {}
+        }
+    }
+
+    /// The boot logo's frame at `now`, drawn `width` x `height`, while it plays (raf.rs): raf.sprx starts coldboot.raf
+    /// with the XMB's start, its script on the video output's resolution and the frame's aspect, and plays it to its
+    /// end, which the start's own end does not cut short. A new start plays it again; the setting off, or no firmware,
+    /// puts it away.
+    fn boot_logo_frame(&mut self, now: f64, width: u32, height: u32) -> Option<(Arc<nagare_scene::raf::Raf>, nagare_scene::raf::Frame)> {
+        let raf = nagare_scene::firmware::active().1.and_then(|a| a.boot_logo().cloned());
+        let Some(raf) = raf else {
+            self.boot_logo = None;
+            self.boot_logo_custom = None;
+            return None;
+        };
+        let raf = self.boot_logo_scene(raf);
+        if let Some(start) = self.themes.boot_started() {
+            if self.boot_logo.as_ref().is_none_or(|(s, _)| *s != start) {
+                let lines = self.scene.video_output;
+                let resolution = match lines {
+                    480 => [720.0, 480.0],
+                    720 => [1280.0, 720.0],
+                    _ => [1920.0, 1080.0],
+                };
+                let aspect = width as f32 / height.max(1) as f32;
+                let player = nagare_scene::raf::Player::new(raf.clone(), resolution, aspect).map_err(|e| eprintln!("boot logo: {e}")).ok();
+                self.boot_logo = Some((start, player));
+            }
+        }
+        let (start, slot) = self.boot_logo.as_mut()?;
+        let player = slot.as_mut()?;
+        if !Arc::ptr_eq(player.raf(), &raf) {
+            *slot = None;
+            return None;
+        }
+        let t = (now - *start).max(0.0);
+        player.designed = self.drawn.boot_logo_curve != 0.0;
+        match player.frame(t, width, height) {
+            Ok(frame) if !frame.draws.is_empty() || player.playing(t) => Some((raf, frame)),
+            Ok(_) => {
+                *slot = None;
+                None
+            }
+            Err(e) => {
+                eprintln!("boot logo: {e}");
+                *slot = None;
+                None
+            }
+        }
     }
 
     /// The frame rate the grain's shutter follows (postprocess.rs): the rate observed, smoothed over
@@ -4795,6 +5258,8 @@ impl App {
             return;
         }
         let mut value = self.panel.to_json(&self.scene, &self.particle_settings, &self.wave_settings, &self.native_settings);
+        // Which version wrote it, so that a later one knows what to carry over (config::carry_over).
+        value["writtenBy"] = env!("CARGO_PKG_VERSION").into();
         value["fps"] = fps_json(self.saved_fps);
         for (key, text) in PROCESS_KEYS.iter().zip(&self.processes) {
             value[*key] = text.clone().into();
@@ -4809,6 +5274,9 @@ impl App {
         value["updateConsent"] = self.update_consent.map_or(serde_json::Value::Null, |c| c.into());
         value["updateAuto"] = self.update_auto.into();
         value["updateNext"] = self.update_next.round().into();
+        value["updateLater"] = self.update_later.as_ref().map_or(serde_json::Value::Null, |(v, until)| serde_json::json!({ "version": v, "until": until.round() }));
+        value["updateSkip"] = self.update_skip.as_ref().map_or(serde_json::Value::Null, |v| v.as_str().into());
+        value["updateNotified"] = self.update_notified.as_ref().map_or(serde_json::Value::Null, |v| v.as_str().into());
         value["titleRandom"] = self.panel.title.remembered.into();
         keep_renderer(&mut value, &self.renderer_saved);
         let text = value.to_string();
@@ -4864,6 +5332,8 @@ impl App {
         self.save_config();
         self.config_writer.finish();
         #[cfg(windows)]
+        self.retire(true);
+        #[cfg(windows)]
         if let Some(w) = self.wallpaper.take() {
             w.detach(false);
         }
@@ -4894,6 +5364,7 @@ impl ApplicationHandler for App {
         if self.gfx.is_some() {
             return;
         }
+        vk::gpu::set_shader_checks(self.native_settings.shader_checks != 0.0);
         let gfx = self.create_gfx(event_loop, !self.options.wallpaper);
         #[cfg(windows)]
         if let Some(hwnd) = Self::hwnd(&gfx.window).filter(|_| self.options.test.is_none()) {
@@ -4938,6 +5409,9 @@ impl ApplicationHandler for App {
             if let Err(e) = presence::start() {
                 eprintln!("presence: {e}");
             }
+            if presence::locked_at_start() {
+                eprintln!("presence: the session was locked as Nagare started in it; waiting for its user");
+            }
             match tray::Tray::new(PRODUCT) {
                 Ok(t) => self.tray = Some(t),
                 Err(e) => eprintln!("tray: {e}"),
@@ -4966,6 +5440,13 @@ impl ApplicationHandler for App {
             return;
         }
         let settings_window = self.settings_window.as_ref().is_some_and(|sw| sw.id() == id);
+        // A window that is neither the scene's, the settings' nor another monitor's - one replaced behind the icons and
+        // standing until its successor's first frame (`retire`), or gone since - answers for nothing: its events are
+        // left alone, so that they do not move the scene in the new window.
+        let scene_window = self.gfx.as_ref().is_some_and(|g| g.window.id() == id);
+        if !scene_window && !settings_window && !self.extras.iter().any(|x| x.id() == id) {
+            return;
+        }
         // The poke shield follows the pointer - leaving its circle ends it - and takes its clicks before egui sees them.
         if let WindowEvent::CursorMoved { position, .. } = &event {
             let now = self.start.elapsed().as_secs_f64();
@@ -5063,7 +5544,7 @@ impl ApplicationHandler for App {
                     // Minimized, the wall's time is skipped; a test's clock counts frames and simply waits, so that the
                     // frame after is the same as without the minimizing (the wall's time in `last` would stop it).
                     if self.options.test.is_none() {
-                        self.last = Some(self.start.elapsed().as_secs_f64());
+                        self.last = Some((self.start.elapsed().as_secs_f64() - self.epoch).max(0.0));
                     }
                 } else {
                     self.frame();
@@ -5141,7 +5622,13 @@ impl ApplicationHandler for App {
             return;
         }
         self.apply_cpu();
-        self.update_tick();
+        // A window replaced behind the icons whose successor has not drawn in RETIRE_AFTER.
+        #[cfg(windows)]
+        self.retire(false);
+        // Nothing reaches out before the scene has been seen: started behind a lock, Nagare waits for its user.
+        if self.seen || !self.paused {
+            self.update_tick();
+        }
         let now = self.start.elapsed().as_secs_f64();
         if self.shield.as_ref().is_some_and(|(on, s)| !s.alive(now) || (*on && self.settings_window.is_none())) {
             self.shield = None;
@@ -5236,6 +5723,10 @@ impl ApplicationHandler for App {
                 }
             }
             draw &= !unseen;
+            if unseen && !self.seen && !self.darkened {
+                self.darkened = true;
+                self.darkness();
+            }
         }
         // Paused or stopped, the loop looks again four times a second. A window is sent no WM_PAINT while hidden, so the
         // scene's first frame behind the icons, drawn before it is shown, is drawn from here.
@@ -5285,6 +5776,7 @@ fn main() {
         args: shown,
         test: None,
         size: None,
+        at: None,
         sets: Vec::new(),
         sets_at: Vec::new(),
         shots: Vec::new(),
@@ -5330,6 +5822,13 @@ fn main() {
                 }
                 None => false,
             },
+            "--at" => {
+                options.at = args.next().and_then(|s| {
+                    let (x, y) = s.split_once(',')?;
+                    Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+                });
+                options.at.is_some()
+            }
             "--size" => {
                 options.size = args.next().and_then(|s| {
                     let (w, h) = s.split_once('x')?;
@@ -5457,6 +5956,8 @@ fn main() {
             #[cfg(windows)]
             "--update-fetch" => {
                 let url = args.next().unwrap_or_default();
+                // Through the proxy as Nagare would go: network.json's, or the one NAGARE_NETWORK points to.
+                net::follow(&net::load(std::env::var_os("NAGARE_NETWORK").is_some()));
                 match update::probe(&url) {
                     Ok(said) => println!("{said}"),
                     Err(e) => println!("refused or failed: {e}"),
@@ -5498,6 +5999,7 @@ fn main() {
                 options.renderer = match args.next().map(|a| a.to_ascii_lowercase()).as_deref() {
                     Some("opengl" | "gl") => Some(Api::OpenGl),
                     Some("vulkan" | "vk" | "metal") => Some(Api::Vulkan),
+                    Some("d3d12" | "dx12" | "direct3d" | "d3d") if cfg!(windows) => Some(Api::D3d12),
                     Some("software" | "warp") => Some(Api::Software),
                     _ => None,
                 };

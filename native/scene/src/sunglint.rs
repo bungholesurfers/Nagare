@@ -290,20 +290,30 @@ impl SunGlint {
         (strength > 0.0).then(|| maru::SunLight { dir: self.sun, colour: self.tint, strength, size: star_size(s), sharpness: s.sun_glint_star_sharpness.max(1.0) as f32 })
     }
 
-    /// The flakes (sunFlakes): None with them off. As bright as the sun is up, the scene is faded in, and the wave's
-    /// own brightness stands.
-    pub fn flakes(&self, s: &NativeSettings) -> Option<Flakes> {
+    /// The flakes' layers (sunFlakeLayer1 to 3): each None while it is off or at nothing. As bright as the sun is up,
+    /// the scene is faded in, and the wave's own brightness stands.
+    pub fn flakes(&self, s: &NativeSettings) -> [Option<Flakes>; FLAKE_LAYERS] {
         let subframes = crate::wave::subframes();
         let wave_gain = (subframes.iter().map(|s| s.1).sum::<f64>() / subframes.len().max(1) as f64) as f32;
-        let gain = s.sun_flakes.max(0.0) as f32 * self.up * self.fade * wave_gain * FLAKE_GAIN;
-        (gain > 0.0).then(|| Flakes {
-            colour: self.tint.map(|c| c * gain),
-            stray: s.sun_flake_colour.clamp(0.0, 1.0) as f32,
-            density: s.sun_flake_density.clamp(1.0, 4000.0) as f32,
-            size: s.sun_flake_size.max(0.0) as f32,
-            sharpness: s.sun_flake_sharpness.max(1.0) as f32,
-            spread: s.sun_flake_spread.clamp(0.0, 1.0) as f32,
-        })
+        let layers = [
+            (s.sun_flake_layer1, s.sun_flakes * s.sun_flakes_opacity.clamp(0.0, 1.0), s.sun_flake_density, s.sun_flake_size, s.sun_flake_sharpness, s.sun_flake_spread, s.sun_flake_colour),
+            (s.sun_flake_layer2, s.sun_flakes2 * s.sun_flakes_opacity2.clamp(0.0, 1.0), s.sun_flake_density2, s.sun_flake_size2, s.sun_flake_sharpness2, s.sun_flake_spread2, s.sun_flake_colour2),
+            (s.sun_flake_layer3, s.sun_flakes3 * s.sun_flakes_opacity3.clamp(0.0, 1.0), s.sun_flake_density3, s.sun_flake_size3, s.sun_flake_sharpness3, s.sun_flake_spread3, s.sun_flake_colour3),
+        ];
+        let mut out = [None; FLAKE_LAYERS];
+        for (layer, (on, strength, density, size, sharpness, spread, colour)) in layers.into_iter().enumerate() {
+            let gain = if on != 0.0 { strength.max(0.0) as f32 * self.up * self.fade * wave_gain * FLAKE_GAIN } else { 0.0 };
+            out[layer] = (gain > 0.0).then(|| Flakes {
+                colour: self.tint.map(|c| c * gain),
+                stray: colour.clamp(0.0, 1.0) as f32,
+                density: density.clamp(1.0, MAX_FLAKE_DENSITY) as f32,
+                size: size.max(0.0) as f32,
+                sharpness: sharpness.max(1.0) as f32,
+                spread: spread.clamp(0.0, 1.0) as f32,
+                layer: layer as u32,
+            });
+        }
+        out
     }
 
     /// The glare (sunGlintGlare): None with it off.
@@ -624,7 +634,8 @@ void main() {
 }";
 
 // uFlake: a cell's size on the screen in pixels, a glint's radius there, the sharpness, the spread. uFlakeColour: the
-// sun's colour with the strength in it, and how far a flake's own colour strays.
+// sun's colour with the strength in it, and how far a flake's own colour strays. uFlakeLayer: which layer, 0 to 2, so
+// that each lays its flakes out apart from the others' - the first as the flakes always were.
 pub const FLAKE_FS: &str = "#version 330 core
 in vec3 vWorld;
 in vec3 vNormal;
@@ -635,6 +646,7 @@ uniform vec3 uSun;
 uniform vec4 uClip;
 uniform vec4 uFlake;
 uniform vec4 uFlakeColour;
+uniform float uFlakeLayer;
 EXPOSED
 // A cell's four numbers, 0 to 1, from whole numbers alone, so that every renderer and driver draws the same flakes.
 uint flakeBits(uint x) {
@@ -642,7 +654,7 @@ uint flakeBits(uint x) {
   return x;
 }
 vec4 flakeHash(vec2 cell, float cells) {
-  uint h = flakeBits(uint(cell.x) ^ flakeBits(uint(cell.y) ^ flakeBits(uint(cells))));
+  uint h = flakeBits(uint(cell.x) ^ flakeBits(uint(cell.y) ^ flakeBits(uint(cells) + uint(uFlakeLayer) * 0x9e3779b9u)));
   uint i = flakeBits(h + 1u);
   return vec4(float(h & 0xffffu), float(h >> 16), float(i & 0xffffu), float(i >> 16)) / 65535.0;
 }
@@ -679,6 +691,11 @@ void main() {
   vec3 t2 = cross(n, t1);
   vec2 a = dFdx(vSheet);
   vec2 b = dFdy(vSheet);
+  // Flakes lying flat in the sheet (no spread) turn the sun to the eye in every cell as the sheet does: where that
+  // is short of `flakes`' least, with a margin for the rounding, none here is lit, and nothing would be added.
+  if (uFlake.w == 0.0 && pow(abs(dot(n, h)), uFlake.z) < 0.00396) {
+    discard;
+  }
   // The cells' size: uFlake.x pixels along the way the sheet is most squeezed on the screen, taken down to a power
   // of two of the mesh's lines, and the next size down fading in as the sheet comes nearer.
   float squeeze = max(max(length(a), length(b)), 1e-6);
@@ -693,8 +710,19 @@ void main() {
 /// A flake at its brightest, against sunFlakes: a point a pixel or two across has to carry.
 const FLAKE_GAIN: f32 = 3.0;
 
-/// A frame's flakes: the sun's colour with their strength in it, how far a flake's own colour strays, how many cells
-/// there are across the screen's height, a glint's breadth in percent of it, the sharpness and the spread.
+/// The flakes' layers, each a set of its own (sunFlakeLayer1 to 3).
+pub const FLAKE_LAYERS: usize = 3;
+
+/// The most flakes across the screen's height: ten to a pixel at 2160 lines, past which nothing more can be seen.
+const MAX_FLAKE_DENSITY: f64 = 20000.0;
+
+/// The seed a layer adds to its cells' hash (`flakeBits` in FLAKE_FS, `FlakeLook::one` on the CPU): the golden ratio's
+/// bits, so that the layers' cells fall apart; 0 for the first, whose flakes are as they always were.
+pub const FLAKE_LAYER_SEED: u32 = 0x9e37_79b9;
+
+/// A frame's flakes, a layer of them: the sun's colour with their strength in it, how far a flake's own colour strays,
+/// how many cells there are across the screen's height, a glint's breadth in percent of it, the sharpness, the spread
+/// and which layer it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flakes {
     pub colour: [f32; 3],
@@ -703,14 +731,19 @@ pub struct Flakes {
     pub size: f32,
     pub sharpness: f32,
     pub spread: f32,
+    pub layer: u32,
 }
 
 impl Flakes {
     /// The uniforms for a frame `height` pixels high: the cells' and the glints' sizes in its pixels.
-    pub fn uniforms(&self, height: f32) -> [(&'static str, Vec<f32>); 2] {
+    pub fn uniforms(&self, height: f32) -> [(&'static str, Vec<f32>); 3] {
         let cell = height / self.density.max(1.0);
         let radius = (0.5 * self.size / 100.0 * height).max(0.6);
-        [("uFlake", vec![cell, radius, self.sharpness, self.spread]), ("uFlakeColour", vec![self.colour[0], self.colour[1], self.colour[2], self.stray])]
+        [
+            ("uFlake", vec![cell, radius, self.sharpness, self.spread]),
+            ("uFlakeColour", vec![self.colour[0], self.colour[1], self.colour[2], self.stray]),
+            ("uFlakeLayer", vec![self.layer as f32]),
+        ]
     }
 }
 
@@ -722,7 +755,7 @@ pub struct Under<'a> {
     /// The way to the sun; any way while it is down, when nothing here is drawn.
     pub sun: [f32; 3],
     pub over: Option<SunGlint>,
-    pub flakes: Option<Flakes>,
+    pub flakes: [Option<Flakes>; FLAKE_LAYERS],
     pub stars: &'a [f32],
     pub glare: Option<Glare>,
     pub clouds: Clouds,
@@ -734,7 +767,7 @@ impl<'a> Under<'a> {
         Under {
             sun: glint.map_or([0.0, 1.0, 0.0], |g| g.sun),
             over: glint.copied().filter(|g| g.over().is_some()),
-            flakes: glint.and_then(|g| g.flakes(s)),
+            flakes: glint.map_or([None; FLAKE_LAYERS], |g| g.flakes(s)),
             stars,
             glare: glint.and_then(|g| g.glare(s)),
             clouds,
@@ -742,7 +775,7 @@ impl<'a> Under<'a> {
     }
 
     pub fn any(&self) -> bool {
-        self.over.is_some() || self.flakes.is_some() || !self.stars.is_empty() || self.glare.is_some()
+        self.over.is_some() || self.flakes.iter().any(Option::is_some) || !self.stars.is_empty() || self.glare.is_some()
     }
 }
 
@@ -754,7 +787,8 @@ impl<'a> Under<'a> {
 //      highlight stays, a hair-thin line of it along a fold goes (sunGlintGlareBreadth);
 //   3. the streaks: what is left drawn out along the lens's lines through each pixel - two to eight of them,
 //      turned a little - fading along their length, their tips tinged as a rainbow, the patch itself kept as the core;
-//      the taps that would read only nothing are passed over, as the cells' brightest says (GLARE_CELLS_FS);
+//      the taps that would read only nothing are passed over, as the cells' brightest says (GLARE_CELLS_FS), and a
+//      pixel with nothing lit within the streaks' reach, as the coarse level says, keeps its core alone;
 //   4. the result added to the scene's light, in the sun's colour, under the camera's exposure.
 // So a star is as big and as bright as the highlight that makes it, comes and goes with it, and a long thin highlight
 // makes a long thin glare: nothing is placed, counted or timed.
@@ -794,20 +828,52 @@ void main() {
   oColor = vec4(lit * smoothstep(uCut.x, uCut.y, lit));
 }";
 
-// The cut's cells, GLARE_CELL texels square, each the brightest of the cut over it and GLARE_REACH texels round it:
-// a tap reads its four texels round where it lands, so one landing in a cell that holds nothing reads nothing. uSize:
-// the cut's size in texels.
+// The cut's cells, GLARE_CELL texels square, each the brightest of the cut over it and two texels round it: a tap
+// reads its four texels round where it lands, so one landing in a cell that holds nothing reads nothing. Taken in two
+// passes, as the brightest of a square is the brightest of its rows' brightest: first each row's over a cell's width
+// and two texels either side (GLARE_ROWS_FS, a cell wide and the cut's height), then each cell's over as many of
+// those rows (GLARE_CELLS_FS) - the same texels, clamped to the cut's edges, as a pass reading the whole square would
+// read, without a long run of reads in each of a few hundred pixels. uSize: the cut's size in texels.
+pub const GLARE_ROWS_FS: &str = "#version 330 core
+out vec4 oColor;
+uniform sampler2D uSrc;
+uniform vec2 uSize;
+void main() {
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  int most = int(uSize.x) - 1;
+  float m = 0.0;
+  for (int i = -2; i < 18; i++) {
+    m = max(m, texelFetch(uSrc, ivec2(clamp(at.x * 16 + i, 0, most), at.y), 0).r);
+  }
+  oColor = vec4(m);
+}";
+
 pub const GLARE_CELLS_FS: &str = "#version 330 core
 out vec4 oColor;
 uniform sampler2D uSrc;
 uniform vec2 uSize;
 void main() {
-  ivec2 corner = ivec2(gl_FragCoord.xy) * 16;
-  ivec2 most = ivec2(uSize) - 1;
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  int most = int(uSize.y) - 1;
   float m = 0.0;
   for (int j = -2; j < 18; j++) {
-    for (int i = -2; i < 18; i++) {
-      m = max(m, texelFetch(uSrc, clamp(corner + ivec2(i, j), ivec2(0), most), 0).r);
+    m = max(m, texelFetch(uSrc, ivec2(at.x, clamp(at.y * 16 + j, 0, most)), 0).r);
+  }
+  oColor = vec4(m);
+}";
+
+// The coarse level: each texel the brightest of GLARE_COARSE x GLARE_COARSE cells (uCount, the cells' count).
+pub const GLARE_COARSE_FS: &str = "#version 330 core
+out vec4 oColor;
+uniform sampler2D uSrc;
+uniform vec2 uCount;
+void main() {
+  ivec2 at = ivec2(gl_FragCoord.xy) * 4;
+  ivec2 most = ivec2(uCount) - 1;
+  float m = 0.0;
+  for (int j = 0; j < 4; j++) {
+    for (int i = 0; i < 4; i++) {
+      m = max(m, texelFetch(uSrc, min(at + ivec2(i, j), most), 0).r);
     }
   }
   oColor = vec4(m);
@@ -817,21 +883,50 @@ void main() {
 /// a texel and a half of where it lands, the half texel more for the hardware's rounding (GLARE_CELLS_FS).
 const GLARE_CELL: i32 = 16;
 
+/// The coarse level's side in cells (GLARE_COARSE_FS).
+const GLARE_COARSE: i32 = 4;
+
 // uLook: the streaks' length in the buffer's texels, how many lines, their turn, and how fast they fade along; uTaps:
 // how many taps each way, one a texel. A run of taps no longer than a cell, both ways, is passed over where the cells
 // round its ends hold nothing (uCells, of uCount cells; uSize, the cut's size in texels): it would add nothing but
-// zeros, so the sum is the same to the bit.
+// zeros, so the sum is the same to the bit. And where the coarse level (uCoarse) holds nothing over every cell a run
+// could read - those within the streaks' length and a texel of this one, clamped to the cells as `brightest` clamps
+// them - every run would be passed over, so the core is all there is, as it would have been.
 pub const GLARE_STREAK_FS: &str = "#version 330 core
 in vec2 vUv;
 out vec4 oColor;
 uniform sampler2D uSrc;
 uniform sampler2D uCells;
+uniform sampler2D uCoarse;
 uniform vec2 uTexel;
 uniform vec2 uSize;
 uniform vec2 uCount;
 uniform vec4 uLook;
 uniform vec3 uColour;
 uniform float uTaps;
+bool unlit() {
+  vec2 p = vUv * uSize;
+  float reach = uLook.x + 1.0;
+  ivec2 lo = ivec2(clamp(floor((p - reach) / 16.0), vec2(0.0), uCount - 1.0)) / 4;
+  ivec2 hi = ivec2(clamp(floor((p + reach) / 16.0), vec2(0.0), uCount - 1.0)) / 4;
+  if (hi.x - lo.x > 7 || hi.y - lo.y > 7) {
+    return false;
+  }
+  for (int j = 0; j < 8; j++) {
+    if (lo.y + j > hi.y) {
+      break;
+    }
+    for (int i = 0; i < 8; i++) {
+      if (lo.x + i > hi.x) {
+        break;
+      }
+      if (texelFetch(uCoarse, lo + ivec2(i, j), 0).r != 0.0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 float brightest(vec2 a, vec2 b) {
   vec2 ca = floor(a * uSize / 16.0);
   vec2 cb = floor(b * uSize / 16.0);
@@ -842,6 +937,10 @@ float brightest(vec2 a, vec2 b) {
 }
 void main() {
   vec3 sum = vec3(textureLod(uSrc, vUv, 0.0).r) * 0.5;
+  if (unlit()) {
+    oColor = vec4(uColour * sum, 0.0);
+    return;
+  }
   int taps = int(uTaps);
   int run = max(1, int(16.0 * uTaps / uLook.x));
   for (int k = 0; k < 8; k++) {
@@ -952,6 +1051,13 @@ pub fn cells(wide: i32, high: i32) -> (i32, i32) {
     ((wide + GLARE_CELL - 1) / GLARE_CELL, (high + GLARE_CELL - 1) / GLARE_CELL)
 }
 
+/// The glare's buffers of brightest values for a buffer `wide` x `high`: the rows (a cell wide, the buffer's height),
+/// the cells, and the coarse level over them.
+pub fn brightest_sizes(wide: i32, high: i32) -> [(i32, i32); 3] {
+    let (cw, ch) = cells(wide, high);
+    [(cw, high), (cw, ch), ((cw + GLARE_COARSE - 1) / GLARE_COARSE, (ch + GLARE_COARSE - 1) / GLARE_COARSE)]
+}
+
 /// OpenGL's drawing of the sun's own light under the exposure (`Under`): the share of the sheen over the wave, the
 /// flakes, the stars and the glare - their programs, the glare's three buffers (the source, the cut and the streaks),
 /// the stars' vertices, and the quad.
@@ -963,11 +1069,14 @@ pub struct SunGl {
     stars_vbo: glow::Buffer,
     source: Program,
     cut: Program,
+    rows: Program,
     cells: Program,
+    coarse: Program,
     streak: Program,
     add: Program,
     targets: Option<[Target; 3]>,
-    cell_target: Option<Target>,
+    /// The rows, the cells and the coarse level (`brightest_sizes`).
+    cell_targets: Option<[Target; 3]>,
     quad: glow::VertexArray,
 }
 
@@ -1002,11 +1111,13 @@ impl SunGl {
                 stars_vbo,
                 source: Program::new(gl, &full(GLINT_VS), &full(GLARE_SOURCE_FS), &mesh, &names(&[&MESH_UNIFORMS, &["uLook"], &CLOUD_UNIFORMS])),
                 cut: Program::new(gl, quad_vs, GLARE_CUT_FS, &["aPos"], &["uSrc", "uTexel", "uCut"]),
+                rows: Program::new(gl, quad_vs, GLARE_ROWS_FS, &["aPos"], &["uSrc", "uSize"]),
                 cells: Program::new(gl, quad_vs, GLARE_CELLS_FS, &["aPos"], &["uSrc", "uSize"]),
-                streak: Program::new(gl, quad_vs, GLARE_STREAK_FS, &["aPos"], &["uSrc", "uCells", "uTexel", "uSize", "uCount", "uLook", "uColour", "uTaps"]),
+                coarse: Program::new(gl, quad_vs, GLARE_COARSE_FS, &["aPos"], &["uSrc", "uCount"]),
+                streak: Program::new(gl, quad_vs, GLARE_STREAK_FS, &["aPos"], &["uSrc", "uCells", "uCoarse", "uTexel", "uSize", "uCount", "uLook", "uColour", "uTaps"]),
                 add: Program::new(gl, quad_vs, &full(GLARE_ADD_FS), &["aPos"], &names(&[&["uSrc"], &EXPOSE_UNIFORMS])),
                 targets: None,
-                cell_target: None,
+                cell_targets: None,
                 quad: crate::gl_util::quad(gl),
             }
         }
@@ -1019,8 +1130,10 @@ impl SunGl {
                 t.release(gl);
             }
         }
-        if let Some(t) = self.cell_target.take() {
-            t.release(gl);
+        if let Some(targets) = self.cell_targets.take() {
+            for t in targets {
+                t.release(gl);
+            }
         }
     }
 
@@ -1068,9 +1181,10 @@ impl SunGl {
                 gl.draw_elements(glow::TRIANGLE_STRIP, mesh.1, glow::UNSIGNED_SHORT, 0);
             }
         }
-        if let Some(flakes) = &under.flakes {
+        // Each layer of the flakes, the mesh again.
+        for flakes in under.flakes.iter().flatten() {
             let p = self.flakes.get_or_insert_with(|| {
-                Program::new(gl, &full(FLAKE_VS), &full(FLAKE_FS), &["aPos", "aNormal", "aUv"], &names(&[&MESH_UNIFORMS, &["uFlake", "uFlakeColour"], &EXPOSE_UNIFORMS, &CLOUD_UNIFORMS]))
+                Program::new(gl, &full(FLAKE_VS), &full(FLAKE_FS), &["aPos", "aNormal", "aUv"], &names(&[&MESH_UNIFORMS, &["uFlake", "uFlakeColour", "uFlakeLayer"], &EXPOSE_UNIFORMS, &CLOUD_UNIFORMS]))
             });
             onto(p);
             set(gl, p, &flakes.uniforms(height as f32));
@@ -1119,7 +1233,7 @@ impl SunGl {
         }
         let targets = self.targets.get_or_insert_with(|| std::array::from_fn(|_| Target::new(gl, w, h, true, glow::LINEAR)));
         let (cw, ch) = cells(w, h);
-        let cell_target = self.cell_target.get_or_insert_with(|| Target::new(gl, cw, ch, true, glow::NEAREST));
+        let cell_targets = self.cell_targets.get_or_insert_with(|| brightest_sizes(w, h).map(|(x, y)| Target::new(gl, x, y, true, glow::NEAREST)));
         let texel = [1.0 / w as f32, 1.0 / h as f32];
         unsafe {
             gl.active_texture(glow::TEXTURE0);
@@ -1150,25 +1264,36 @@ impl SunGl {
             gl.uniform_2_f32(p.u("uTexel"), step[0], step[1]);
             gl.uniform_2_f32(p.u("uCut"), glare.cut[0], glare.cut[1]);
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            cell_target.bind(gl);
-            let p = &self.cells;
-            gl.use_program(Some(p.prog));
-            gl.bind_texture(glow::TEXTURE_2D, Some(targets[1].tex));
-            gl.uniform_1_i32(p.u("uSrc"), 0);
-            gl.uniform_2_f32(p.u("uSize"), w as f32, h as f32);
-            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            // The cells' brightest: the rows, the cells, the coarse level.
+            for (i, (p, from)) in [(&self.rows, targets[1].tex), (&self.cells, cell_targets[0].tex), (&self.coarse, cell_targets[1].tex)].into_iter().enumerate() {
+                cell_targets[i].bind(gl);
+                gl.use_program(Some(p.prog));
+                gl.bind_texture(glow::TEXTURE_2D, Some(from));
+                gl.uniform_1_i32(p.u("uSrc"), 0);
+                if i < 2 {
+                    gl.uniform_2_f32(p.u("uSize"), w as f32, h as f32);
+                } else {
+                    gl.uniform_2_f32(p.u("uCount"), cw as f32, ch as f32);
+                }
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
             targets[2].bind(gl);
             let p = &self.streak;
             gl.use_program(Some(p.prog));
             gl.bind_texture(glow::TEXTURE_2D, Some(targets[1].tex));
             gl.uniform_1_i32(p.u("uSrc"), 0);
             gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(cell_target.tex));
+            gl.bind_texture(glow::TEXTURE_2D, Some(cell_targets[1].tex));
             gl.uniform_1_i32(p.u("uCells"), 2);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, Some(cell_targets[2].tex));
+            gl.uniform_1_i32(p.u("uCoarse"), 3);
             gl.active_texture(glow::TEXTURE0);
             gl.uniform_2_f32(p.u("uTexel"), texel[0], texel[1]);
             set(gl, p, &glare.streak_uniforms(w, h));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            gl.active_texture(glow::TEXTURE3);
+            gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.active_texture(glow::TEXTURE0);
@@ -1306,10 +1431,17 @@ mod tests {
         let glint = SunGlint::new(&s, [0.5, 0.9], 16.0 / 9.0, 1.0).unwrap();
         s.sun_glint_glare = 0.0;
         s.sun_flakes = 0.0;
+        s.sun_flake_layer2 = 0.0;
+        s.sun_flake_layer3 = 0.0;
         assert!(!Under::new(Some(&glint), &s, &[], Clouds::default()).any(), "nothing with the glare and the flakes off, and no stars");
         s.sun_flakes = 1.0;
         let under = Under::new(Some(&glint), &s, &[], Clouds::default());
-        assert!(under.flakes.is_some() && under.glare.is_none() && under.over.is_none());
+        assert!(under.flakes[0].is_some() && under.flakes[1].is_none() && under.glare.is_none() && under.over.is_none());
+        // Each layer by its own switch, and each laid out apart.
+        s.sun_flake_layer1 = 0.0;
+        s.sun_flake_layer3 = 1.0;
+        let under = Under::new(Some(&glint), &s, &[], Clouds::default());
+        assert!(under.flakes[0].is_none() && under.flakes[2].is_some_and(|f| f.layer == 2));
         s.sun_clouds = 0.0;
         assert_eq!(Clouds::new(&s, 100.0), Clouds::default(), "a clear sky with the clouds off");
         s.sun_clouds = 0.5;

@@ -59,6 +59,12 @@ impl Warning {
         self.first.is_some() || !matches!(self.state, State::Idle)
     }
 
+    /// Whether it shows, or is to show at the first frame, before the start, and has the XMB's start still to play
+    /// again after it.
+    pub fn before_start(&self) -> bool {
+        self.first == Some(1) || matches!(self.state, State::Showing { before: true, restarted: false, .. })
+    }
+
     /// Shows it now, as the setting says (before the start: the XMB's start plays again after it).
     pub fn show_now(&mut self, now: f64, settings: &NativeSettings) {
         let before = settings.epilepsy_warning.round() == 1.0;

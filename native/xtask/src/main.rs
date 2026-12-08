@@ -5,10 +5,14 @@
 //!
 //! Profile-guided optimisation, in three steps or all at once (`pgo`): an instrumented build (`pgo-instrument`), which
 //! the training runs - `--test` runs through the paths a session takes - drive (`pgo-train`), what they recorded
-//! merged into `pgo/nagare.profdata` beside a note of the compiler (`pgo-merge`), and the optimised build from it
-//! (`pgo-build`). The training draws the scene, so it wants a GPU; the release workflow only builds from the kept
-//! profile. A profile fits only the compiler that recorded it (`rust-toolchain.toml` pins it) and the code it was
-//! recorded on: code changed since merely goes unoptimised.
+//! merged into `pgo/nagare.profdata` beside a note of the compiler and of the code it was recorded on (`pgo-merge`),
+//! and the optimised build from it (`pgo-build`). The training draws the scene, so it wants a GPU; the release workflow
+//! only builds from the kept profile. A profile fits only the compiler that recorded it (`rust-toolchain.toml` pins it)
+//! and the code it was recorded on: code changed since merely goes unoptimised, and `pgo-build` says so (`pgo-check`).
+//!
+//! The third-party notices, `notices/THIRD-PARTY-NOTICES.txt`, which ship beside the exes, are made with cargo-about
+//! (`notices`) and committed; `check`, which the release workflow runs, and CI (`notices --check`) fail when
+//! Cargo.lock has moved on since they were made.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,13 +20,17 @@ use std::process::Command;
 const USAGE: &str = "\
 cargo xtask <task>, from native/:
 
-  build                quick release build (thin LTO): target/release
+  build                quick release build (no LTO): target/release
   check                what CI checks: clippy for Windows, Linux and macOS and for xtask (warnings are errors), and the tests
   pgo                  the whole PGO pass: pgo-instrument, pgo-train, pgo-merge, pgo-build (~20 minutes)
   pgo-instrument       the instrumented build, into target/pgo-instrumented
   pgo-train [SECONDS]  the training runs with it (default 12 scene seconds each)
   pgo-merge            merge what they recorded into pgo/nagare.profdata, the profile the release workflow builds from
   pgo-build            the optimised release build from pgo/nagare.profdata (fat LTO, one codegen unit): target/release
+  pgo-check            whether pgo/nagare.profdata fits this build: the compiler and the code it was recorded with
+  notices [--check]    make notices/THIRD-PARTY-NOTICES.txt again, the licences of the crates the shipped exes are
+                       built from, with cargo-about (cargo install --locked --features cli cargo-about@0.9.3);
+                       --check only says whether it was made from Cargo.lock as it is, and needs no cargo-about
   installer [--no-build] [--install]
                        build the release exes (unless --no-build: package those already built, a PGO build's say),
                        package them with Inno Setup 6 into target/installer/nagare-setup-VERSION.exe, and with
@@ -41,14 +49,15 @@ cargo xtask <task>, from native/:
                        each stage's CPU and each pass's GPU cost under locked GPU clocks: Vulkan and OpenGL, each
                        as a --test run (vsync off: the frame's pure work) and a --window run (real pacing), 15 s
                        each at 1920x1080, the reports into DIR and each run's table printed. Locks the GPU's clocks
-                       at their maximum first (sudo nvidia-smi --lock-gpu-clocks: left to the driver, a scene this
-                       light runs at half the clock and jitters), or at --clock's MHz, and puts them back after,
+                       first, in the middle of the card's table, where they hold steady whatever the load (sudo
+                       nvidia-smi --lock-gpu-clocks: left to the driver, a scene this light runs at half the clock and
+                       jitters), or at --clock's MHz, and puts them back after,
                        whatever happens; --no-lock measures as the driver clocks. The runs take a copy of the config, the panel
                        hidden, never the user's own (a run autosaves what --set gives it). Quit Nagare first: the
                        runs would share the GPU with it. ARGS go to every run
   perf --reset         put the GPU's clocks back, after a perf cut short
   boot-sound FILE      make Nagare's boot sound from a sound file of your own (ffmpeg): into its config folder
-  ready                everything before a commit: check, pgo, installer --no-build --install
+  ready                everything before a commit: notices, check, pgo, installer --no-build --install
   help                 this
 ";
 
@@ -138,6 +147,9 @@ fn main() {
         },
         Some("pgo-merge") => pgo_merge(),
         Some("pgo-build") => pgo_build(),
+        Some("pgo-check") => pgo_check(),
+        Some("notices") if rest.contains(&"--check") => notices_check(),
+        Some("notices") => notices(),
         Some("installer") => installer(rest.contains(&"--no-build"), rest.contains(&"--install")),
         Some("shots") => shots(&rest),
         Some("compare") => match rest.as_slice() {
@@ -209,7 +221,7 @@ fn free(exes: &[PathBuf]) {
 /// The release folder's own exes.
 fn release_exes() -> Vec<PathBuf> {
     let dir = native().join("target").join("release");
-    ["nagare", "nagare-watchdog", "nagare-release", "nagare-neighbour"].iter().map(|n| exe(&dir, n)).collect()
+    ["nagare", "nagare-watchdog", "nagare-neighbour"].iter().map(|n| exe(&dir, n)).collect()
 }
 
 fn build() -> Result {
@@ -219,6 +231,8 @@ fn build() -> Result {
 }
 
 fn check() -> Result {
+    step("third-party notices");
+    notices_check()?;
     for target in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
         step(&format!("clippy, {target}"));
         run(cargo().args(["clippy", "--workspace", "--release", "--target", target, "--", "-D", "warnings"]))?;
@@ -306,9 +320,200 @@ fn pgo_merge() -> Result {
     std::fs::create_dir_all(kept.parent().unwrap()).map_err(|e| e.to_string())?;
     run(Command::new(&profdata).arg("merge").arg("-o").arg(&kept).arg(&profiles))?;
     let compiler = compiler()?;
-    std::fs::write(kept.with_extension("profdata.txt"), format!("{compiler}\n")).map_err(|e| e.to_string())?;
+    // What it was recorded with and from, for pgo_check: the code as it is now, which the training ran.
+    std::fs::write(kept.with_extension("profdata.txt"), format!("{compiler}\nsource {}\n", profiled_source()?)).map_err(|e| e.to_string())?;
     println!("kept the profile: {} (recorded with {compiler})", kept.display());
     Ok(())
+}
+
+/// Says so when the kept profile was recorded with another compiler than this one, which it may not fit, or from other
+/// code than what is built now, which it fits the less the more has changed. Its note says what it was recorded with
+/// and from (`pgo_merge`). Only ever a warning: a stale profile still builds, and is no worse than none for what changed.
+fn pgo_check() -> Result {
+    let kept = kept_profile();
+    if !kept.exists() {
+        return Err(format!("no profile at {}; cargo xtask pgo first (on a PC with a GPU)", kept.display()));
+    }
+    let note = std::fs::read_to_string(kept.with_extension("profdata.txt")).unwrap_or_default();
+    let recorded = note.lines().next().map(str::trim).filter(|l| !l.is_empty()).unwrap_or("unknown");
+    let compiler = compiler()?;
+    let mut fits = true;
+    if recorded != compiler {
+        warn(&format!("the profile was recorded with '{recorded}', this build is '{compiler}': it may not apply"));
+        fits = false;
+    }
+    match note.lines().find_map(|l| l.strip_prefix("source ")) {
+        Some(from) if from.trim() == profiled_source()? => {}
+        Some(_) => {
+            warn("the profile was recorded from other code than this: the more has changed since, the less it fits (cargo xtask pgo records it again)");
+            fits = false;
+        }
+        None => {
+            warn("the profile's note does not say what code it was recorded from: it may be older than this (cargo xtask pgo records it again)");
+            fits = false;
+        }
+    }
+    if fits {
+        println!("the profile fits: recorded with {compiler}, from this very code");
+    }
+    Ok(())
+}
+
+/// A warning, written so that GitHub Actions shows it on the run when it runs there.
+fn warn(what: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        println!("::warning::{what}");
+    } else {
+        println!("warning: {what}");
+    }
+}
+
+/// Where the code the profile measures lies: Nagare's own crates that the instrumented build is made of.
+const PROFILED: [&str; 3] = ["src", "scene/src", "pup/src"];
+
+/// FNV-1a, 64 bits, the fingerprints' hash: they only have to notice a change, and xtask keeps to the standard library.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    /// A file's text under its name, with LF line ends whatever the checkout has.
+    fn file(&mut self, name: &str, bytes: &[u8]) {
+        let text: Vec<u8> = bytes.iter().enumerate().filter(|&(i, &b)| !(b == b'\r' && bytes.get(i + 1) == Some(&b'\n'))).map(|(_, &b)| b).collect();
+        self.feed(name.as_bytes());
+        self.feed(&[0]);
+        self.feed(&(text.len() as u64).to_le_bytes());
+        self.feed(&text);
+    }
+}
+
+/// A fingerprint of the Rust the profile measures, as it is now, for its note: every .rs file under PROFILED by its path
+/// from native/ and its contents.
+fn profiled_source() -> Result<String> {
+    let mut files = Vec::new();
+    for dir in PROFILED {
+        rust_files(&native().join(dir), &mut files)?;
+    }
+    let mut named: Vec<(String, PathBuf)> =
+        files.into_iter().map(|f| (f.strip_prefix(native()).unwrap_or(&f).to_string_lossy().replace('\\', "/"), f)).collect();
+    named.sort();
+    let mut hash = Fnv::new();
+    for (name, path) in named {
+        hash.file(&name, &std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    }
+    Ok(format!("{:016x}", hash.0))
+}
+
+/// Every .rs file under `dir`.
+fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) -> Result {
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, into)?;
+        } else if path.extension().is_some_and(|x| x == "rs") {
+            into.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The third-party notices, from native/: they ship beside the exes, in the installer and the portable zip.
+const NOTICES: &str = "notices/THIRD-PARTY-NOTICES.txt";
+
+/// The cargo-about they are made with: another may read the licences, or lay them out, otherwise.
+const CARGO_ABOUT: &str = "0.9.3";
+
+/// How the notices' last line begins; the fingerprint of what they were made from follows it.
+const NOTICES_MADE: &str = "Made by cargo xtask notices from Cargo.lock, fingerprint ";
+
+/// The notices made again: the licences of the crates the shipped exes are built from (notices/about.toml says which),
+/// laid out by notices/template.hbs, offline - from the crates' sources Cargo already has, so the same every time -
+/// with the fingerprint of what they were made from as their last line. Any warning of cargo-about's fails them: when
+/// a clarification's files no longer match, it warns and carries on without them.
+fn notices() -> Result {
+    step("third-party notices");
+    let found = cargo().args(["about", "--version"]).output().ok().filter(|o| o.status.success());
+    let found = found.map_or("none".into(), |o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if found != format!("cargo-about {CARGO_ABOUT}") {
+        return Err(format!("the notices are made with cargo-about {CARGO_ABOUT} (found: {found}): cargo install --locked --features cli cargo-about@{CARGO_ABOUT}"));
+    }
+    let made = native().join("target").join("notices.txt");
+    std::fs::create_dir_all(native().join("target")).map_err(|e| e.to_string())?;
+    let mut cmd = cargo();
+    cmd.args(["about", "generate", "--fail", "--frozen", "-c", "notices/about.toml", "-m", "Cargo.toml", "-o"]).arg(&made).arg("notices/template.hbs");
+    println!("> cargo about generate --fail --frozen -c notices/about.toml -m Cargo.toml -o {} notices/template.hbs", made.display());
+    let out = cmd.output().map_err(|e| format!("cargo about: {e}"))?;
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    print!("{said}");
+    if !out.status.success() || said.contains("WARN") || said.contains("ERROR") {
+        return Err("cargo about did not make the notices cleanly (above)".into());
+    }
+    let text = std::fs::read_to_string(&made).map_err(|e| format!("{}: {e}", made.display()))?.replace("\r\n", "\n");
+    let _ = std::fs::remove_file(&made);
+    // The template prints no paths, and nothing of this PC's may ship: make sure.
+    for var in ["USERPROFILE", "HOME"] {
+        if let Some(home) = std::env::var_os(var).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3) {
+            if text.contains(&home) || text.contains(&home.replace('\\', "/")) {
+                return Err(format!("the notices name a path of this PC's ({var}): the template must not print paths"));
+            }
+        }
+    }
+    let text = format!("{}\n\n{NOTICES_MADE}{}\n", text.trim_end(), notices_source()?);
+    let path = native().join(NOTICES);
+    if std::fs::read_to_string(&path).map(|t| t.replace("\r\n", "\n")).ok().as_deref() == Some(text.as_str()) {
+        println!("{NOTICES} is up to date");
+    } else {
+        std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("wrote {NOTICES}, {} KB", text.len() / 1024);
+    }
+    Ok(())
+}
+
+/// Whether the notices were made from Cargo.lock, the config and the template as they are now. Needs no cargo-about.
+fn notices_check() -> Result {
+    let text = std::fs::read_to_string(native().join(NOTICES)).map_err(|e| format!("{NOTICES}: {e}; cargo xtask notices makes it"))?;
+    let made_from = text.lines().rev().find_map(|l| l.strip_prefix(NOTICES_MADE)).map(str::trim);
+    if made_from == Some(notices_source()?.as_str()) {
+        println!("the third-party notices were made from Cargo.lock as it is");
+        Ok(())
+    } else {
+        Err(format!("{NOTICES} was made from another Cargo.lock, config or template than this: cargo xtask notices makes it again (with cargo-about {CARGO_ABOUT})"))
+    }
+}
+
+/// A fingerprint of what the notices are made from: Cargo.lock's crates that come from elsewhere - a registry, a git
+/// repository; Nagare's own have no source - by name, version and source, sorted; then the config and the template;
+/// then cargo-about's version. Any change to the lock's crates counts, even one the notices leave out (a build tool, a
+/// Linux crate): making them again then changes their last line alone.
+fn notices_source() -> Result<String> {
+    let read = |p: &str| std::fs::read(native().join(p)).map_err(|e| format!("{p}: {e}"));
+    let lock = String::from_utf8_lossy(&read("Cargo.lock")?).replace("\r\n", "\n");
+    let mut crates: Vec<String> = lock
+        .split("[[package]]")
+        .filter_map(|block| {
+            let field = |key: &str| block.lines().find_map(|l| Some(l.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim().trim_matches('"').to_string()));
+            Some(format!("{} {} {}", field("name")?, field("version")?, field("source")?))
+        })
+        .collect();
+    crates.sort();
+    let mut hash = Fnv::new();
+    for c in &crates {
+        hash.feed(c.as_bytes());
+        hash.feed(b"\n");
+    }
+    for p in ["notices/about.toml", "notices/template.hbs"] {
+        hash.file(p, &read(p)?);
+    }
+    hash.feed(CARGO_ABOUT.as_bytes());
+    Ok(format!("{:016x}", hash.0))
 }
 
 fn pgo_build() -> Result {
@@ -317,11 +522,7 @@ fn pgo_build() -> Result {
     if !kept.exists() {
         return Err(format!("no profile at {}; cargo xtask pgo first (on a PC with a GPU)", kept.display()));
     }
-    let recorded = std::fs::read_to_string(kept.with_extension("profdata.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into());
-    let compiler = compiler()?;
-    if recorded != compiler {
-        println!("warning: the profile was recorded with '{recorded}', this build is '{compiler}': it may not apply");
-    }
+    pgo_check()?;
     free(&release_exes());
     let mut cmd = cargo();
     release_profile(&mut cmd).env("RUSTFLAGS", format!("-Cprofile-use={}", kept.display())).args(["build", "--release"]);
@@ -546,6 +747,9 @@ const PERF_RUNS: &[(&str, &[&str])] = &[
     ("vk-window", &["--renderer", "vulkan", "--window"]),
     ("gl-test", &["--renderer", "opengl", "--test"]),
     ("gl-window", &["--renderer", "opengl", "--window"]),
+    // Direct3D 12 is Windows' alone.
+    ("dx-test", &["--renderer", "d3d12", "--test"]),
+    ("dx-window", &["--renderer", "d3d12", "--window"]),
 ];
 
 /// nvidia-smi, if the system has it: on PATH, or where the driver puts it on Windows.
@@ -566,6 +770,12 @@ fn nvidia_smi() -> Option<PathBuf> {
 fn smi_query(smi: &Path, field: &str) -> Option<String> {
     let o = Command::new(smi).args([&format!("--query-gpu={field}"), "--format=csv,noheader,nounits"]).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string())
+}
+
+/// The graphics clocks the GPU has, in MHz; none if nvidia-smi will not say.
+fn supported_clocks(smi: &Path) -> Vec<u32> {
+    let Ok(o) = Command::new(smi).args(["--query-supported-clocks=graphics", "--format=csv,noheader,nounits"]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect()
 }
 
 /// nvidia-smi as administrator - through sudo, Windows' own (in inline mode) or Unix's - which the clocks need.
@@ -605,15 +815,19 @@ unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
     std::process::exit(130)
 }
 
-/// The GPU's clocks locked at their maximum, or at `--clock`'s, and put back when this drops - the runs done, an error, a panic - or on
-/// Ctrl-C. Without it a scene as light as Nagare's leaves the GPU at a low power state, every pass taking about three
-/// times as long and jittering with the clock, so runs would not compare.
+/// The GPU's clocks locked in the middle of the card's table, or at `--clock`'s, and put back when this drops - the
+/// runs done, an error, a panic - or on Ctrl-C. Without it a scene as light as Nagare's leaves the GPU at a low power
+/// state, every pass taking about three times as long and jittering with the clock, so runs would not compare. The top
+/// of the table is no lock: under load the power limit and the heat pull the card down from it again, some 10%,
+/// where the middle holds steady whatever the load.
 struct ClockLock(PathBuf);
 
 impl ClockLock {
     fn take(smi: &Path, at: Option<u32>) -> Result<(Self, u32)> {
         let top: u32 = smi_query(smi, "clocks.max.sm").and_then(|s| s.parse().ok()).ok_or("nvidia-smi reports no clocks.max.sm")?;
-        let max = at.unwrap_or(top).min(top);
+        let table = supported_clocks(smi);
+        let middle = table.iter().min().map_or(top / 2, |low| (low + top) / 2);
+        let max = at.unwrap_or_else(|| table.into_iter().min_by_key(|c| c.abs_diff(middle)).unwrap_or(middle)).min(top);
         #[cfg(windows)]
         {
             let _ = LOCKED_SMI.set(smi.to_path_buf());
@@ -751,6 +965,9 @@ fn perf(args: &[&str]) -> Result {
     };
     let clocks = if guard.is_some() { "clocks locked" } else { "clocks as the driver sets them" };
     for (name, run_args) in PERF_RUNS {
+        if name.starts_with("dx-") && !cfg!(windows) {
+            continue;
+        }
         step(&format!("perf: {name} ({clocks})"));
         let report = out.join(format!("{name}.json")).display().to_string();
         let mut cmd = Command::new(&exe_path);
@@ -767,6 +984,7 @@ fn perf(args: &[&str]) -> Result {
 }
 
 fn ready() -> Result {
+    notices()?;
     check()?;
     pgo()?;
     installer(true, true)?;

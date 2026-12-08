@@ -32,8 +32,7 @@ fn set_tonemap(p: &mut Params, n: &NativeSettings, range: f32) {
     p.f("uTmMatch", &[if n.tm_match != 0.0 { mid_grey_gain(n, range) as f32 } else { 1.0 }]);
     p.f("uTmSaturation", &[n.tm_saturation as f32]);
     p.i("uTmAgxLook", &[n.tm_agx_look.round() as i32]);
-    let gt = [n.tm_gt_max, n.tm_gt_contrast, n.tm_gt_linear_start, n.tm_gt_linear_length, n.tm_gt_black, n.tm_gt_pedestal];
-    p.f("uTmGt", &gt.map(|v| v as f32));
+    p.f("uTmGt", &crate::postprocess::gt_uniforms(n, range));
     p.f("uTmHableWhite", &[n.tm_hable_white as f32]);
     p.f("uTmReinhardWhite", &[n.tm_reinhard_white as f32]);
 }
@@ -87,11 +86,17 @@ struct Backdrop {
     snapshot: Option<Tex>,
     /// Shows the first moment at once, as `backdrop.rs`'s does.
     settled: bool,
-    /// Eases the next moment in from black, as at the app's start: the XMB's start played again.
+    /// Clears the buffer to black before the next ease, as at the app's start (`restart`).
     pub black: bool,
 }
 
 impl Backdrop {
+    /// `backdrop.rs`'s: starts again as at the app's start, no moment had and the first eased in from black.
+    fn restart(&mut self) {
+        self.state = BackdropState { shader: 0, date: None, serial: None, timer: 0.0, fade: 0.0, ease: Ease::Smooth };
+        self.black = true;
+    }
+
     fn new(gpu: &Gpu) -> Self {
         Backdrop {
             console: gpu.program(programs::backdrop_console(), Vertex::Quad),
@@ -310,6 +315,7 @@ impl AutoExposure {
     fn update(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, settings: &NativeSettings, screen: &Tex, dt_sec: f64, tonemapped: Option<f64>, gt7: &Tex, hdr: Option<&crate::hdr::Hdr>) {
         let enabled = settings.ae_enabled != 0.0;
         let range = hdr.map_or(1.0, |h| h.range());
+        let top = hdr.map_or(1.0, |h| h.top());
         let (target, meter) = crate::auto_exposure::targets(settings, hdr);
         let block = crate::auto_exposure::zone_blocks(settings, screen.width as i32) as u32;
         self.meter_block = block;
@@ -375,7 +381,7 @@ impl AutoExposure {
         p.f("uTarget", &[target]);
         p.f("uMax", &[settings.ae_max_push as f32]);
         p.f("uMaxPull", &[settings.ae_max_pull as f32]);
-        p.f("uPullAbove", &[settings.ae_pull_above as f32 * range]);
+        p.f("uPullAbove", &[settings.ae_pull_above as f32 * top]);
         p.f("uDt", &[dt_sec as f32]);
         p.f("uQuantile", &[settings.ae_percentile.clamp(0.0, 1.0) as f32]);
         p.f("uRise", &[settings.ae_push_time.max(0.01) as f32]);
@@ -383,7 +389,7 @@ impl AutoExposure {
         p.f("uGain", &[GAIN]);
         p.f("uLongTime", &[(settings.ae_long_minutes * 60.0) as f32]);
         p.f("uLongRange", &[settings.ae_long_range as f32]);
-        p.f("uRange", &[range]);
+        p.f("uRange", &[top]);
         p.i("uMeter", &[meter]);
         let (low, high) = crate::auto_exposure::mean_band(settings);
         p.f("uMeanLow", &[low]);
@@ -589,6 +595,14 @@ struct Post {
 }
 
 impl Post {
+    /// The scene started over for the XMB's start played again: auto exposure from nothing, and the noise's and the
+    /// grain's counters back to where the renderer starts them, as at the app's start.
+    fn restart(&mut self) {
+        self.ae.fresh = true;
+        self.noise_count = 0;
+        self.frame = 0;
+    }
+
     fn new(gpu: &Gpu, ae_format: wgpu::TextureFormat) -> Self {
         let noise = vec![0u8; NOISE_SIZE * NOISE_SIZE * 4];
         let noise_sampling = Sampling { linear: false, repeat_u: true, repeat_v: true };
@@ -1038,19 +1052,16 @@ impl Scene {
         self.backdrop.settled = true;
     }
 
-    /// Eases the backdrop's next moment in from black: the XMB's start played again.
-    pub fn blacken_backdrop(&mut self) {
-        self.backdrop.black = true;
+    /// The scene started over for the XMB's start played again: the backdrop, auto exposure, the noise and the grain
+    /// start again as at the app's start.
+    pub fn restart(&mut self) {
+        self.backdrop.restart();
+        self.post.restart();
     }
 
     /// Once the frame is submitted: maps the AE readout asked for in it.
     pub fn submitted(&self) {
         self.post.ae.map_readout();
-    }
-
-    /// Starts AE again from nothing on the next frame.
-    pub fn reset_ae(&mut self) {
-        self.post.ae.fresh = true;
     }
 
     /// The wave's light buffer as the composite reads it - the sub-frames' sum while motion-blurred - and its scale, one

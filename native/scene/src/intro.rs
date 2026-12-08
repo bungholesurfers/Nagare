@@ -2,10 +2,11 @@
 //! the very first start) a card after the console's 2009 advertisements, before the XMB's start.
 //!
 //! - **The benchmark** runs when the display drivers are new to Nagare (`machine.rs`), so at the first start too. The
-//!   scene is drawn as it always is, uncapped and unseen, under a black screen that says what is going on between the
-//!   two lines across the screen of the console's dialogs; it stops by the wall clock, BENCH_WARMUP then BENCH_MEASURE
+//!   scene is drawn as it always is, uncapped, under a screen that says what is going on between the two lines across
+//!   the screen of the console's dialogs, the scene let through it blurred; it stops by the wall clock, BENCH_WARMUP then BENCH_MEASURE
 //!   seconds, and counts the frames drawn in the second. What it measured, and the frame cap that chooses, shows for
-//!   RESULT_HOLD, a bar running down the time left, then fades. Run again once the first start is behind - the drivers
+//!   RESULT_HOLD - or, when it says more (the software renderer's lines), as long as it takes to read - a bar running
+//!   down the time left, then fades. Run again once the first start is behind - the drivers
 //!   changed, the renderer recovered, or asked for - it is `short`: half as long, and its result says only what it
 //!   changed.
 //! - **The epilepsy warning** comes next, before the start, as it is set (`warning.rs`).
@@ -32,6 +33,11 @@ const BENCH_MEASURE: f64 = 8.0;
 /// The result shows this long, then fades over RESULT_FADE: 13 s in all.
 const RESULT_HOLD: f64 = 12.4;
 const RESULT_FADE: f64 = 0.6;
+/// Or, when it says more, as long as it takes to read: RESULT_NOTICE to see it come, then RESULT_WORDS a second, up
+/// to RESULT_READ_MAX.
+const RESULT_NOTICE: f64 = 2.0;
+const RESULT_WORDS: f64 = 4.0;
+const RESULT_READ_MAX: f64 = 30.0;
 /// The benchmark's screen lets the scene through from REVEAL_AT over REVEAL_IN and lets its blur go from UNBLUR_AT
 /// over UNBLUR, short or long alike - the scene itself comes in slowly under it, by the XMB's own fade (main.rs's
 /// BENCH_FADE_MS); as its result comes, the blur and the black come back over REVEAL_OUT.
@@ -74,7 +80,7 @@ const BOLD: &str = "Nagare";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
-    /// Drawing unseen: since when by the wall clock, the frames counted since the warm-up, and when the last came.
+    /// Drawing uncapped: since when by the wall clock, the frames counted since the warm-up, and when the last came.
     Bench { wall: std::time::Instant, frames: u64, last: std::time::Instant },
     /// What the benchmark found (`Intro::result`), since when.
     Result { since: f64 },
@@ -90,8 +96,9 @@ pub struct Intro {
     warning: bool,
     /// A run after the first start's: half as long.
     short: bool,
-    /// What the result says.
+    /// What the result says, and how long it shows.
     result: String,
+    hold: f64,
 }
 
 /// What a frame of the intro asks of the app.
@@ -107,7 +114,7 @@ impl Intro {
     /// The intro at this start: the benchmark with `bench` (`short`, after the first start), the warning before the
     /// start with `warning`, the card with `card`; at `now`.
     pub fn new(bench: bool, short: bool, warning: bool, card: bool, now: f64) -> Self {
-        let mut intro = Intro { stage: Stage::Done, card, warning, short, result: String::new() };
+        let mut intro = Intro { stage: Stage::Done, card, warning, short, result: String::new(), hold: 0.0 };
         intro.stage = if bench {
             let now = std::time::Instant::now();
             Stage::Bench { wall: now, frames: 0, last: now }
@@ -187,17 +194,24 @@ impl Intro {
         Step { finished: self.stage == Stage::Done, ..Step::default() }
     }
 
-    /// The benchmark's warm-up and measured part, and how long its result shows: halved when short.
+    /// The benchmark's warm-up and measured part, and how long its result shows at least: halved when short.
     fn times(&self) -> (f64, f64, f64) {
         let k = if self.short { 0.5 } else { 1.0 };
         (BENCH_WARMUP * k, BENCH_MEASURE * k, RESULT_HOLD * k)
+    }
+
+    /// How long `result` shows: `least`, or as long as it takes to read.
+    fn hold_for(result: &str, least: f64) -> f64 {
+        let read = RESULT_NOTICE + result.split_whitespace().count() as f64 / RESULT_WORDS;
+        least.max(read.min(RESULT_READ_MAX))
     }
 
     /// Moves it on a frame, to `now`; `describe` is what the result says of a measured rate, and whether the run is
     /// short.
     pub fn update(&mut self, now: f64, describe: impl Fn(f64, bool) -> String) -> Step {
         let mut step = Step::default();
-        let (warmup, measure, hold) = self.times();
+        let (warmup, measure, least) = self.times();
+        let hold = self.hold;
         match &mut self.stage {
             Stage::Bench { wall, frames, last } => {
                 // Frames held back - the scene paused for another program, the session locked - start the count again.
@@ -214,6 +228,7 @@ impl Intro {
                     let fps = *frames as f64 / (t - warmup).max(1e-3);
                     step.measured = Some(fps);
                     self.result = describe(fps, self.short);
+                    self.hold = Self::hold_for(&self.result, least);
                     self.stage = Stage::Result { since: now };
                 }
             }
@@ -245,7 +260,8 @@ impl Intro {
         painter.rect_filled(screen, 0.0, Color32::from_black_alpha((cover * 255.0).round() as u8));
         let Some(family) = crate::warning::family(ctx, s.epilepsy_warning_font.round().max(0.0) as usize) else { return };
         let inset = s.benchmark_line_inset.clamp(0.0, 0.49) as f32;
-        let (warmup, measure, hold) = self.times();
+        let (warmup, measure, _) = self.times();
+        let hold = self.hold;
         match self.stage {
             Stage::Bench { wall, .. } => {
                 let t = wall.elapsed().as_secs_f64();
@@ -253,7 +269,7 @@ impl Intro {
                 Dialog {
                     shown: smooth(t / 0.5),
                     title: "Nagare is judging your PC",
-                    message: "Drawing the scene as fast as it can, unseen, to find the frame rate it can keep. This takes a few seconds.",
+                    message: "Drawing the scene as fast as it can, to find the frame rate this PC can keep.\nThis takes a few seconds.",
                     progress,
                     inset,
                 }
